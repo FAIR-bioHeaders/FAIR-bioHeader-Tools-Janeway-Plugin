@@ -48,13 +48,47 @@ deployment and its editorial requirements are **prospective**, not confirmed.
 
 ## Licensing
 
-MPL-2.0 for new contributions from March 2025 onward, with the historical
-USDA-ARS public-domain split recorded verbatim in LICENSE (adapted from the
-toolkit LICENSE blob `2e942bbd11cf4b4dfffc28ac1be15945fa6722bf`). Do not
-normalize the historical notice, relicense the scaffold, or imply that this
-license covers Janeway itself (upstream Janeway is AGPL-3.0; nothing of it is
-bundled here — record the integration/dependency boundary in issue #1 before
-any implementation lands).
+**Software (new project-owned code from March 2025 onward):** MPL-2.0 — the family standard
+for new software contributions. David Molik left USDA in February 2025. Historical USDA-ARS
+material released under the preserved public-domain notice retains that status within the
+United States; other contributions retain their applicable terms. The project's
+`LICENSE` file documents the provenance split between these eras (adapted from the toolkit
+LICENSE blob `2e942bbd11cf4b4dfffc28ac1be15945fa6722bf`). Do not normalize old notices to
+the new license, and do not "clean up" a historical PDDL/public-domain line.
+
+**Upstream dependency boundary:** This scaffold must **not** imply that its license covers
+Janeway itself — upstream Janeway is AGPL-3.0; nothing of it is bundled here. Record the
+integration/dependency boundary in issue #1 before any implementation lands.
+
+**Test datasets and generated databases:** ODbL-1.0 (Open Database License) for newly created
+project-owned database collections where the project has authority to grant database rights.
+Reference: <https://opendatacommons.org/licenses/odbl/>. This applies to publication metadata
+databases, submission workflow state databases and derived bibliographic compilations where
+the project holds relevant rights.
+
+**Database rights versus content rights:** ODbL licenses the structure, curation and
+compilation of a database — not individual sequences, articles, books or other
+constituent works within it. Document the applicable terms for each source's constituent
+material separately. A project cannot grant ODbL-1.0 over third-party publication data,
+crosswalk records, journal metadata or any biological/citation resource that was not authored
+by the project.
+
+**Mixed fixtures:** Distinguish (1) newly authored metadata headers and database schema,
+(2) database compilation/organization structure, (3) original Python code (MPL-2.0), and
+(4) third-party published records, DOI metadata and citation data. Do not apply a blanket
+license that contradicts any component's terms.
+
+**Preserved material:** Retain historical USDA/public-domain notices verbatim in LICENSE,
+previously distributed license permissions, third-party terms and immutable fixture bytes.
+Copying, converting, annotating, packaging or generating derivatives from third-party
+material does not establish ownership or authority to relicense it. Preserve released
+artifact bytes as-is.
+
+**Uncertainty:** Where rights or ODbL applicability are uncertain, document the specific
+question for maintainer disposition — do not invent permissions, ownership or legal
+conclusions. Flag for review: derived data with unclear upstream authority, cross-jurisdictional
+public-domain equivalence, and newly generated datasets built from mixed-license sources.
+
 
 ## Security posture for future work (planning only, nothing to run yet)
 
