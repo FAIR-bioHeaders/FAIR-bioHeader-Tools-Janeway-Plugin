@@ -63,7 +63,7 @@ integration/dependency boundary in issue #1 before any implementation lands.
 **Test datasets and generated databases:** ODbL-1.0 (Open Database License) for newly created
 project-owned database collections where the project has authority to grant database rights.
 Reference: <https://opendatacommons.org/licenses/odbl/>. This applies to publication metadata
-databases, submission workflow state schemas and derived bibliographic compilations where
+databases, submission workflow state databases and derived bibliographic compilations where
 the project holds relevant rights.
 
 **Database rights versus content rights:** ODbL licenses the structure, curation and
