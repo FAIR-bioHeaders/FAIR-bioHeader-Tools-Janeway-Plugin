@@ -49,8 +49,9 @@ deployment and its editorial requirements are **prospective**, not confirmed.
 ## Licensing
 
 **Software (new project-owned code from March 2025 onward):** MPL-2.0 — the family standard
-for new software contributions. David Molik left USDA in February 2025; contributions before
-that date carry public-domain / PDDL-era terms within the United States. The project's
+for new software contributions. David Molik left USDA in February 2025. Historical USDA-ARS
+material released under the preserved public-domain notice retains that status within the
+United States; other contributions retain their applicable terms. The project's
 `LICENSE` file documents the provenance split between these eras (adapted from the toolkit
 LICENSE blob `2e942bbd11cf4b4dfffc28ac1be15945fa6722bf`). Do not normalize old notices to
 the new license, and do not "clean up" a historical PDDL/public-domain line.
