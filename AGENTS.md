@@ -101,6 +101,29 @@ tool/schema versions used. Replacements of source files or publication
 context invalidate prior verifications — verification results are
 revision-scoped.
 
+## Deposition and archival
+
+The authoritative federation-wide strategy is
+[`docs/DEPOSITION-STRATEGY.md`](https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Specification/blob/66b935c78c26778ef8c0115ee931e78733346872/docs/DEPOSITION-STRATEGY.md)
+in FAIR-bioHeaders-Specification. K-REx is first choice for white papers,
+technical reports and grey literature; CaltechDATA is the proposed primary
+destination for microPublication-linked genomic datasets; Zenodo archives
+versioned software/specification releases and standalone reusable datasets; books
+remain in the separate Fulcrum lane.
+
+For this repository: deposit is deferred until a pilot release; no production compatibility or release claim is authorized here.
+
+Distinguish proposed destination, prepared draft, uploaded files, published record
+and accepted community membership. Preserve historical releases, permissions and
+third-party notices. MPL-2.0 applies to applicable software contributions; ODbL
+is project policy for appropriate newly generated project-owned
+datasets/databases, while individual fixtures, schemas and snapshots are not
+automatically databases. Neither software nor database policy automatically
+determines a report's prose license or relicenses third-party material. This
+guidance authorizes no deposit, DOI reservation/registration, publication or
+external account change. Track operational routing in FAIR-bioHeaders/FAIR-bioHeaders-Specification#311 and the Zenodo ledger
+in FAIR-bioHeaders/FAIR-bioHeaders-Specification#299.
+
 ## Working conventions
 
 - Link every PR to its issue (`Closes #N` only when merge fulfills complete
