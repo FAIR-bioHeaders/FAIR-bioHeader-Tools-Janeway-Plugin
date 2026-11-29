@@ -46,6 +46,28 @@ deployment and its editorial requirements are **prospective**, not confirmed.
 - DOI deposit, staging acceptance, release publication and production
   deployment are separate explicit human decisions.
 
+## Upstream Janeway handoff
+
+Follow README.md's upstream review/discovery route. The official plugin listing
+is a discovery surface, not evidence of a public third-party submission or
+approval process. Janeway's contribution guidance and issue tracker provide a
+starting point for a proposed integration discussion; ask maintainers about
+external maintenance, listing and any required core changes rather than assuming
+core inclusion or hosted deployment.
+
+Preparing an introduction or candidate package is distinct from sending it.
+Do not contact Janeway, open an upstream issue/PR or request a listing without
+explicit authorization for that external communication. Repository documentation
+work alone does not grant that authorization. State the current scaffold status
+honestly; an introduction need not imply installation readiness.
+
+Before a candidate handoff, record the exact commit, intended workflow, actual
+supported/tested versions and surfaces, dependencies, install/rollback guidance,
+maintainer and known limits. Keep upstream feedback, NPP staging acceptance,
+release/Zenodo archival and production deployment separate. Record any actual
+outreach and response on discovery issue #1 and the Project 13 ledger; never
+claim acceptance, endorsement or compatibility from silence or a listing.
+
 ## Licensing
 
 **Software (new project-owned code from March 2025 onward):** MPL-2.0 — the family standard
