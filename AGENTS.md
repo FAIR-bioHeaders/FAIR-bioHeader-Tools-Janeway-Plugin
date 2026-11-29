@@ -87,8 +87,8 @@ datasets/databases, while individual fixtures, schemas and snapshots are not
 automatically databases. Neither software nor database policy automatically
 determines a report's prose license or relicenses third-party material. This
 guidance authorizes no deposit, DOI reservation/registration, publication or
-external account change. Track operational routing in #311 and the Zenodo ledger
-in #299.
+external account change. Track operational routing in FAIR-bioHeaders/FAIR-bioHeaders-Specification#311 and the Zenodo ledger
+in FAIR-bioHeaders/FAIR-bioHeaders-Specification#299.
 
 ## Working conventions
 
