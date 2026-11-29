@@ -42,6 +42,43 @@ Coordination: [Project 13](https://github.com/orgs/FAIR-bioHeaders/projects/13).
 
 Each issue records prerequisites and acceptance evidence. First confirm the target Janeway release, extension points, JATS flavor/version, NPP editorial/file-hosting requirements and DOI deposit route. Then demonstrate one complete standalone FHR fixture before production integration. Staging acceptance, release publication, DOI deposit and production deployment have their own explicit decisions.
 
+## Upstream Janeway review and plugin discovery
+
+**Preferred path:** implement and maintain the plugin in
+[FAIR-bioHeader-Tools-Janeway-Plugin](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin)
+first, then submit a pinned candidate to the Janeway team through their agreed
+official plugin submission/review route, requesting architectural review and
+possible inclusion in their [plugin listing](https://janeway.systems/pages/support/plugins/index).
+That is a proposed handoff, not an accepted submission or an endorsement. As of
+November 29, 2026, we have not identified a documented public third-party plugin
+upload or approval process.
+
+The starting route is an integration proposal in the
+[Janeway issue tracker](https://github.com/openlibhums/janeway/issues), following
+its [contribution guidance](https://github.com/openlibhums/janeway/blob/master/CONTRIBUTING.md).
+Ask the maintainers which route they prefer: continued external maintenance,
+listing/documentation, a separate plugin contribution, or any necessary core
+changes. Do not assume that a plugin must be merged into Janeway core or that a
+listing guarantees installation on a hosted service.
+
+An early maintainer-approved process inquiry may clarify the route while this
+repository remains a planning scaffold; it is not the formal candidate submission.
+Implement and validate the candidate here before that submission. The candidate
+handoff should supply the repository and pinned commit, intended workflow,
+maintenance contact, tested Janeway/Python/dependency versions, journal and
+repository surface coverage, installation/rollback instructions, test evidence
+and known limitations. Ask for guidance on hooks, integration conventions and
+third-party plugin review requirements. Never substitute planned tests for
+executed compatibility evidence.
+
+Upstream feedback, NPP administrator approval and staging installation
+([#4](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/4)),
+and a supported release
+([#5](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/5))
+are separate milestones. Zenodo archives an approved release; it does not submit
+a plugin to Janeway. CaltechDATA account access is a separate data-deposit matter.
+No upstream contact, listing request or installable release is claimed here.
+
 ## Development
 
 No installation command or supported runtime matrix exists yet. See [discovery issue #1](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/1) for the local spike and dependency/version decisions.
