@@ -44,8 +44,11 @@ Each issue records prerequisites and acceptance evidence. First confirm the targ
 
 ## Upstream Janeway review and plugin discovery
 
-We intend to offer this integration to the Janeway team for architectural review
-and possible inclusion in their [plugin listing](https://janeway.systems/pages/support/plugins/index).
+**Preferred path:** implement and maintain the plugin in
+[FAIR-bioHeader-Tools-Janeway-Plugin](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin)
+first, then submit a pinned candidate to the Janeway team through their agreed
+official plugin submission/review route, requesting architectural review and
+possible inclusion in their [plugin listing](https://janeway.systems/pages/support/plugins/index).
 That is a proposed handoff, not an accepted submission or an endorsement. As of
 November 29, 2026, we have not identified a documented public third-party plugin
 upload or approval process.
@@ -58,8 +61,9 @@ listing/documentation, a separate plugin contribution, or any necessary core
 changes. Do not assume that a plugin must be merged into Janeway core or that a
 listing guarantees installation on a hosted service.
 
-A maintainer-approved introduction can happen while this repository is still a
-planning scaffold. State that status explicitly. A later installation-candidate
+An early maintainer-approved process inquiry may clarify the route while this
+repository remains a planning scaffold; it is not the formal candidate submission.
+Implement and validate the candidate here before that submission. The candidate
 handoff should supply the repository and pinned commit, intended workflow,
 maintenance contact, tested Janeway/Python/dependency versions, journal and
 repository surface coverage, installation/rollback instructions, test evidence

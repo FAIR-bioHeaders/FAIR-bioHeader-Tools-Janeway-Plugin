@@ -48,7 +48,9 @@ deployment and its editorial requirements are **prospective**, not confirmed.
 
 ## Upstream Janeway handoff
 
-Follow README.md's upstream review/discovery route. The official plugin listing
+The maintainer prefers official submission to the Janeway team after the plugin
+is implemented and validated in this repository. Follow README.md's upstream
+review/discovery route to confirm the team's actual submission requirements. The official plugin listing
 is a discovery surface, not evidence of a public third-party submission or
 approval process. Janeway's contribution guidance and issue tracker provide a
 starting point for a proposed integration discussion; ask maintainers about
