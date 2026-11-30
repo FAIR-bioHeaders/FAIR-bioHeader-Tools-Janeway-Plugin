@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fair-bioheaders-janeway"
+version = "0.0.1.dev0"
+description = "Bounded Janeway verification worker slice for FAIR-bioHeaders"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MPL-2.0"}
+authors = [{name = "FAIR-bioHeaders contributors"}]
+dependencies = [
+  # PyPI fair-bioheaders==0.14.0 lacks bioheaders.npp_report/_engine required by
+  # this slice. Pin the merged Tools-Python commit until a compatible PyPI release.
+  "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@4b877f29222881862e7c653d8c80cb24c430cf3a",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "contract: pure contract tests (no installed backend required)",
+  "integration: installed Tools-Python/engine integration tests",
+]

@@ -26,17 +26,27 @@ receipts remain accurate history, not future permission.
 
 ## What this repository is (and is not)
 
-A **planning scaffold**: README.md, LICENSE and this file. There is no plugin
-code, no installable package, no supported runtime matrix and no deployment.
-Do not present any part of it as shipped functionality, and do not invent an
-installer, version or compatibility claim. The New Prairie Press journal, its
-deployment and its editorial requirements are **prospective**, not confirmed.
+This repository is a **planning scaffold plus bounded local slices explicitly
+authorized by maintainer direction**. It is not an installable Janeway plugin,
+has no supported production runtime matrix, and has no deployment. Do not present
+any part of it as shipped production functionality, and do not invent a Janeway
+installer, supported production version, or compatibility claim. The New Prairie
+Press journal, its deployment and its editorial requirements are **prospective**,
+not confirmed.
+
+The bounded verification-worker slice (Plugin #2/#8, Spec #292) is local
+validation code only: versioned contract, bounded subprocess worker, and
+installed Tools-Python/Rust-engine-backed FHR schema/integrity checks. It does
+not implement publication hooks, approval UI, DOI registration, complete-article
+insertion, or production storage adapters.
 
 ## Scope discipline
 
 - Feature work belongs to Project 13 and its tracked issues
-  (Janeway-Plugin #1–#5, specification #248/#249, Tools #169/#170). This
-  Round 16 documentation and policy lane must **not** implement them.
+  (Janeway-Plugin #1–#5, specification #248/#249, Tools #169/#170). Bounded
+  implementation slices are permitted only when explicitly authorized by
+  maintainer direction; this worker slice was authorized for Plugin #2/#8 and
+  Spec #292 and must remain within its stated boundaries.
 - Verification, table generation and JATS/HTML/DOI exporters belong to
   FAIR-bioHeaders-Tools; contracts and mappings belong to
   FAIR-bioHeaders-Specification. Keep the split shown in README.md.

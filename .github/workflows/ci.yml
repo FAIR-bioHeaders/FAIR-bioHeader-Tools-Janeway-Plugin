@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build plugin wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist
+
+      - name: Install wheel and pinned runtime dependencies in clean environment
+        run: |
+          python -m venv /tmp/fbh-ci-env
+          /tmp/fbh-ci-env/bin/python -m pip install --upgrade pip
+          # Explicit immutable pins (not workstation files / editable dependency checkouts).
+          # fair-bioheaders 0.14.0 on PyPI predates npp_report/_engine; pin the merged
+          # Tools-Python commit that provides the installed API this slice uses.
+          # Install it before the plugin wheel so pip does not satisfy the dependency
+          # with PyPI 0.14.0 (same version number, different content).
+          /tmp/fbh-ci-env/bin/python -m pip install \
+            "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@4b877f29222881862e7c653d8c80cb24c430cf3a" \
+            "fair-bioheaders-tools==0.1.0" \
+            "pytest>=7,<10"
+          /tmp/fbh-ci-env/bin/python -m pip install dist/fair_bioheaders_janeway-*.whl
+
+      - name: Verify installed packages are outside source checkout
+        run: |
+          /tmp/fbh-ci-env/bin/python - <<'PY'
+          import importlib.metadata as m, pathlib, sys
+          checkout = pathlib.Path.cwd().resolve()
+          for pkg in ['fair-bioheaders','fair-bioheaders-tools','fair-bioheaders-janeway']:
+            d = m.distribution(pkg)
+            loc = pathlib.Path(str(d.locate_file(''))).resolve()
+            print(pkg, d.version, loc)
+            if pkg == 'fair-bioheaders-janeway':
+              # installed from built wheel; must not be editable checkout
+              direct = (d.read_text('direct_url.json') or '')
+              if 'editable' in direct:
+                raise SystemExit(f'{pkg} is editable: {direct}')
+            else:
+              if loc == checkout or checkout in loc.parents:
+                raise SystemExit(f'{pkg} resolved inside checkout: {loc}')
+          import fair_bioheaders_tools as t
+          print('engine', t.__version__, t.ABI_VERSION)
+          PY
+
+      - name: Run contract tests outside source checkout
+        run: |
+          set -euo pipefail
+          TESTDIR=$(mktemp -d /tmp/fbh-contract-tests.XXXXXX)
+          cp -R tests "$TESTDIR/tests"
+          cd "$TESTDIR"
+          out=$(mktemp)
+          /tmp/fbh-ci-env/bin/python -m pytest -m contract -q -ra 2>&1 | tee "$out"
+          if grep -Eq "[0-9]+ skipped|SKIPPED" "$out"; then
+            echo "Contract tests were skipped" >&2
+            exit 1
+          fi
+
+      - name: Run installed-backend integration tests outside source checkout
+        env:
+          BIOHEADERS_ENGINE: rust
+          FHR_REQUIRE_ENGINE: "1"
+        run: |
+          set -euo pipefail
+          TESTDIR=$(mktemp -d /tmp/fbh-integration-tests.XXXXXX)
+          cp -R tests "$TESTDIR/tests"
+          cd "$TESTDIR"
+          # Must exercise real installed backend; missing deps/skips are failures.
+          /tmp/fbh-ci-env/bin/python - <<'PY'
+          import importlib.metadata as m
+          for pkg in ['fair-bioheaders','fair-bioheaders-tools']:
+            print(pkg, m.version(pkg))
+          import fair_bioheaders_tools
+          PY
+          out=$(mktemp)
+          /tmp/fbh-ci-env/bin/python -m pytest -m integration -q --maxfail=1 -ra 2>&1 | tee "$out"
+          if grep -Eq "[0-9]+ skipped|SKIPPED" "$out"; then
+            echo "Integration tests were skipped; missing dependencies cannot count as success" >&2
+            exit 1
+          fi
