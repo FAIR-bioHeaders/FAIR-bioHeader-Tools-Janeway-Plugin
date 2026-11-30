@@ -2,7 +2,9 @@
 
 Janeway integration for verified FAIR-bioHeaders (FH*) metadata tables in genomic data-note papers.
 
-**Status: planning scaffold.** This repository currently contains documentation and a work backlog, not an installable plugin. The New Prairie Press journal and deployment are prospective; publisher requirements and agreement remain to be confirmed.
+**Status: planning scaffold plus a bounded local verification-worker slice.** This repository is not an installable Janeway plugin, has no supported production runtime matrix, and has no deployment. The New Prairie Press journal and deployment are prospective; publisher requirements and agreement remain to be confirmed.
+
+The bounded worker slice (Refs [#2](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/2), [#8](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/8)) provides a versioned request/result contract, bounded subprocess adapter, and installed Tools-Python/Rust-engine-backed FHR schema/integrity checks for local validation. It does **not** implement publication hooks, approval UI, DOI registration, complete-article insertion, or production storage adapters. See [docs/worker-slice.md](docs/worker-slice.md).
 
 ## Intended workflow
 
@@ -79,9 +81,37 @@ are separate milestones. Zenodo archives an approved release; it does not submit
 a plugin to Janeway. CaltechDATA account access is a separate data-deposit matter.
 No upstream contact, listing request or installable release is claimed here.
 
+## Bounded worker slice (local validation)
+
+See [docs/worker-slice.md](docs/worker-slice.md) for the versioned contract,
+bounded subprocess model, stale-completion rules, and fail-closed publication
+posture preserved for later integration.
+
+### Install (local slice only)
+
+```console
+python3 -m venv .venv
+.venv/bin/pip install -e '.[test]'
+# Install compatible Tools-Python/runtime packages, e.g.:
+# .venv/bin/pip install fair-bioheaders==<version> fair-bioheaders-tools==<version>
+```
+
+This installs the bounded worker-slice package for local validation. It does not
+install a Janeway plugin into Janeway and does not establish a supported
+production runtime matrix.
+
+### Test
+
+```console
+BIOHEADERS_ENGINE=rust FHR_REQUIRE_ENGINE=1 .venv/bin/pytest -q
+```
+
+Record exact package versions, wheel/artifact identities, backend selection, and
+test output outside the source checkout when reporting evidence.
+
 ## Development
 
-No installation command or supported runtime matrix exists yet. See [discovery issue #1](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/1) for the local spike and dependency/version decisions.
+No supported Janeway plugin installation command or production runtime matrix exists yet. See [discovery issue #1](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/1) for the local spike and dependency/version decisions.
 
 Implementation should reuse pinned toolkit capabilities; preserve source bytes and source/context provenance; bound jobs, decompression and parsing; keep confidential review files permission-controlled; disable XML external-entity/network resolution; and test the actual JATS-to-HTML rendering path. Every generated table/report must identify the approved input revision and relevant tool/schema/profile versions.
 
@@ -97,6 +127,8 @@ New project contributions from March 2025 onward use **MPL-2.0**, subject to the
 The license notice and unmodified MPL text are adapted from FAIR-bioHeaders-Tools LICENSE at blob `2e942bbd11cf4b4dfffc28ac1be15945fa6722bf`, retaining the historical USDA notice verbatim. Previously distributed versions retain their existing permissions.
 
 [Janeway](https://github.com/openlibhums/janeway) is licensed under [AGPL-3.0](https://github.com/openlibhums/janeway/blob/master/LICENSE). No Janeway source is bundled in this scaffold, and this repository's license does not relicense Janeway. Future copied/modified upstream files retain their own notices. Distribution or hosting of a combined work must comply with the applicable licenses; record the integration/dependency boundary in issue #1 before adding implementation.
+
+Runtime dependencies for the bounded worker slice are declared in `pyproject.toml`: `fair-bioheaders` (Tools-Python; MPL-2.0 in its upstream repository) and optionally `fair-bioheaders-tools` (Rust engine wheel) when Rust-backed execution is selected/required. This slice uses their installed APIs; it does not vendor them. Operators must comply with the licenses and notices of installed dependencies and any combined deployment.
 
 ## References
 

@@ -1,0 +1,302 @@
+# MPL-2.0
+"""Janeway-side adapter for bounded verification worker execution.
+
+This module normalizes journal/preprint requests, executes the worker in a
+bounded subprocess, validates the result contract, and rejects stale
+completions. It is not a Janeway hook/publication integration.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+from .contract import (
+    CONTRACT_VERSION,
+    ContractError,
+    ObjectIdentity,
+    VerificationRequest,
+    VerificationResult,
+)
+
+DEFAULT_TIMEOUT_S = 120.0
+MAX_STDOUT_BYTES = 256 * 1024
+MAX_STDERR_BYTES = 256 * 1024
+MAX_RESULT_FILE_BYTES = 2 * 1024 * 1024
+
+
+class WorkerExecutionError(RuntimeError):
+    """The bounded worker could not produce an acceptable result."""
+
+    def __init__(self, message: str, *, kind: str, detail: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.detail = detail or {}
+
+
+@dataclass(frozen=True)
+class WorkerRun:
+    request: VerificationRequest
+    result: VerificationResult | None
+    returncode: int | None
+    stdout: bytes
+    stderr: bytes
+    timed_out: bool
+    stdout_truncated: bool
+    stderr_truncated: bool
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    import hashlib
+
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def capture_identity(path: str | os.PathLike[str], *, object_id: str, revision_id: str, media_type: str | None = None) -> ObjectIdentity:
+    p = Path(path)
+    digest, size = _sha256_file(p)
+    return ObjectIdentity(
+        object_id=object_id,
+        revision_id=revision_id,
+        sha256=digest,
+        size_bytes=size,
+        path=str(p),
+        media_type=media_type,
+    )
+
+
+def build_request(
+    *,
+    surface: str,
+    request_id: str,
+    source_path: str | os.PathLike[str],
+    source_object_id: str,
+    source_revision_id: str,
+    source_media_type: str | None = None,
+    context_path: str | os.PathLike[str] | None = None,
+    context_object_id: str | None = None,
+    context_revision_id: str | None = None,
+    context_media_type: str | None = None,
+    require_rust_engine: bool = False,
+) -> VerificationRequest:
+    """Build a normalized request for journal or preprint surfaces.
+
+    The adapter captures byte identity at request-build time. The caller must
+    ensure the path refers to the captured revision bytes intended for
+    verification.
+    """
+    if surface not in {"journal", "preprint"}:
+        raise ContractError("surface must be 'journal' or 'preprint'")
+    source = capture_identity(source_path, object_id=source_object_id, revision_id=source_revision_id, media_type=source_media_type)
+    context = None
+    if context_path is not None:
+        if context_object_id is None or context_revision_id is None:
+            raise ContractError("context_object_id and context_revision_id are required when context_path is provided")
+        context = capture_identity(context_path, object_id=context_object_id, revision_id=context_revision_id, media_type=context_media_type)
+    return VerificationRequest(
+        contract_version=CONTRACT_VERSION,
+        request_id=request_id,
+        surface=surface,  # type: ignore[arg-type]
+        source=source,
+        context=context,
+        require_rust_engine=require_rust_engine,
+    )
+
+
+def _read_bounded(path: Path, limit: int) -> tuple[bytes, bool]:
+    with path.open("rb") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        return data[:limit], True
+    return data, False
+
+
+def _kill_process(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def run_worker_subprocess(
+    request: VerificationRequest,
+    *,
+    worker_python: str | None = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    max_stdout_bytes: int = MAX_STDOUT_BYTES,
+    max_stderr_bytes: int = MAX_STDERR_BYTES,
+    env: Mapping[str, str] | None = None,
+) -> WorkerRun:
+    """Execute the worker with bounded subprocess controls.
+
+    No shell interpolation is used. stdout/stderr are captured to temp files and
+    read with explicit size bounds. On timeout the child is killed.
+    """
+    if timeout_s <= 0:
+        raise ValueError("timeout_s must be positive")
+    py = worker_python or sys.executable
+    request_obj = request.to_dict()
+
+    with tempfile.TemporaryDirectory(prefix="fbh-jw-") as td:
+        tdir = Path(td)
+        request_path = tdir / "request.json"
+        result_path = tdir / "result.json"
+        stdout_path = tdir / "stdout.bin"
+        stderr_path = tdir / "stderr.bin"
+        request_path.write_text(json.dumps(request_obj, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+
+        cmd = [py, "-m", "fair_bioheaders_janeway.worker", "--request", str(request_path), "--output", str(result_path)]
+        child_env = os.environ.copy()
+        if env:
+            child_env.update(env)
+
+        timed_out = False
+        returncode: int | None = None
+        with stdout_path.open("wb") as stdout_fh, stderr_path.open("wb") as stderr_fh:
+            proc = subprocess.Popen(cmd, stdout=stdout_fh, stderr=stderr_fh, env=child_env, close_fds=True)
+            try:
+                returncode = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_process(proc)
+                returncode = proc.returncode
+
+        stdout, stdout_trunc = _read_bounded(stdout_path, max_stdout_bytes)
+        stderr, stderr_trunc = _read_bounded(stderr_path, max_stderr_bytes)
+
+        result: VerificationResult | None = None
+        if not timed_out and result_path.exists():
+            size = result_path.stat().st_size
+            if size <= MAX_RESULT_FILE_BYTES:
+                try:
+                    raw = json.loads(result_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict) and raw.get("ok") is False and "error" in raw:
+                        # Worker-level contract/input error payload.
+                        result = None
+                    else:
+                        result = VerificationResult.from_dict(raw)
+                except Exception:
+                    result = None
+            else:
+                result = None
+
+        return WorkerRun(
+            request=request,
+            result=result,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+            stdout_truncated=stdout_trunc,
+            stderr_truncated=stderr_trunc,
+        )
+
+
+def _assert_current_identity(identity: ObjectIdentity, *, label: str) -> None:
+    p = Path(identity.path)
+    if not p.exists():
+        raise WorkerExecutionError(f"{label} missing at completion: {identity.path}", kind="stale")
+    digest, size = _sha256_file(p)
+    if digest != identity.sha256 or size != identity.size_bytes:
+        raise WorkerExecutionError(
+            f"{label} changed after request capture", kind="stale",
+            detail={"expected_sha256": identity.sha256, "observed_sha256": digest, "expected_size": identity.size_bytes, "observed_size": size},
+        )
+
+
+def evaluate_run(run: WorkerRun) -> VerificationResult:
+    """Validate a worker run and reject stale/malformed/unavailable outcomes."""
+    if run.timed_out:
+        raise WorkerExecutionError("worker timed out", kind="timeout", detail={"returncode": run.returncode})
+    if run.returncode != 0:
+        stderr = run.stderr.decode("utf-8", errors="replace")
+        raise WorkerExecutionError(
+            f"worker exited nonzero ({run.returncode})",
+            kind="worker-exit",
+            detail={"returncode": run.returncode, "stderr": stderr[:2000], "stdout_truncated": run.stdout_truncated, "stderr_truncated": run.stderr_truncated},
+        )
+    if run.result is None:
+        raise WorkerExecutionError(
+            "worker produced malformed or missing result",
+            kind="malformed-result",
+            detail={"returncode": run.returncode, "stdout_bytes": len(run.stdout), "stderr": run.stderr.decode("utf-8", errors="replace")[:2000]},
+        )
+
+    result = run.result
+    if result.request_id != run.request.request_id:
+        raise WorkerExecutionError("result request_id does not match request", kind="malformed-result")
+    if result.surface != run.request.surface:
+        raise WorkerExecutionError("result surface does not match request", kind="malformed-result")
+    if result.stale:
+        raise WorkerExecutionError("worker reported stale result", kind="stale", detail={"errors": result.errors})
+
+    # Adapter-side stale guard: reject if source/context changed since request capture.
+    _assert_current_identity(run.request.source, label="source")
+    if run.request.context is not None:
+        _assert_current_identity(run.request.context, label="context")
+
+    # Ensure result binds to the request source identity.
+    src = result.source
+    if src.get("sha256") != run.request.source.sha256 or src.get("size_bytes") != run.request.source.size_bytes:
+        raise WorkerExecutionError("result source identity does not match request", kind="stale")
+    if result.source_observed is None or result.source_observed.sha256 != run.request.source.sha256:
+        raise WorkerExecutionError("result observed source identity does not match request", kind="stale")
+
+    return result
+
+
+def verify_request(
+    request: VerificationRequest,
+    *,
+    worker_python: str | None = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    max_stdout_bytes: int = MAX_STDOUT_BYTES,
+    max_stderr_bytes: int = MAX_STDERR_BYTES,
+    env: Mapping[str, str] | None = None,
+) -> VerificationResult:
+    run = run_worker_subprocess(
+        request,
+        worker_python=worker_python,
+        timeout_s=timeout_s,
+        max_stdout_bytes=max_stdout_bytes,
+        max_stderr_bytes=max_stderr_bytes,
+        env=env,
+    )
+    return evaluate_run(run)
+
+
+def normalized_request_pair(
+    *,
+    request_id_prefix: str,
+    source_path: str | os.PathLike[str],
+    source_object_id: str,
+    source_revision_id: str,
+    require_rust_engine: bool = False,
+) -> dict[str, VerificationRequest]:
+    """Build equivalent journal/preprint requests for contract parity tests."""
+    common = dict(
+        source_path=source_path,
+        source_object_id=source_object_id,
+        source_revision_id=source_revision_id,
+        require_rust_engine=require_rust_engine,
+    )
+    return {
+        "journal": build_request(surface="journal", request_id=f"{request_id_prefix}-journal", **common),
+        "preprint": build_request(surface="preprint", request_id=f"{request_id_prefix}-preprint", **common),
+    }
