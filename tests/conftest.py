@@ -19,6 +19,11 @@ except Exception:
         sys.path.insert(0, str(SRC))
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "contract: pure contract tests (no installed backend required)")
+    config.addinivalue_line("markers", "integration: installed Tools-Python/engine integration tests")
+
+
 def _sha512_256(text: str) -> str:
     import base64
 
