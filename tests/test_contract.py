@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import pytest
 
+pytestmark = pytest.mark.contract
+
+import pytest
+
 from fair_bioheaders_janeway.contract import (
     CONTRACT_VERSION,
     ContractError,

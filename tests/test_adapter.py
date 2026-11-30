@@ -1,6 +1,10 @@
 # MPL-2.0
 from __future__ import annotations
 
+import pytest
+
+pytestmark = pytest.mark.integration
+
 import json
 import os
 import stat
@@ -202,7 +206,8 @@ def test_truncated_oversized_worker_output(valid_fhr, tmp_path):
     run = run_worker_subprocess(req, worker_python=str(big), timeout_s=30)
     with pytest.raises(WorkerExecutionError) as ei:
         evaluate_run(run)
-    assert ei.value.kind == "malformed-result"
+    # Adapter may kill on output limit during execution (worker-exit) or reject malformed result.
+    assert ei.value.kind in {"malformed-result", "worker-exit"}
 
 
 def test_unavailable_runtime_real_worker(valid_fhr, tmp_path):
@@ -282,3 +287,29 @@ def test_temp_file_isolation(valid_fhr, tmp_path):
     # Ensure run has bounded captured outputs (bytes, not files)
     assert isinstance(run.stdout, bytes)
     assert isinstance(run.stderr, bytes)
+
+
+def test_output_limit_enforced_during_execution(valid_fhr, tmp_path):
+    # Regression: adapter must bound stdout/stderr/result during execution, not only after completion.
+    noisy = _write_fake_worker(
+        tmp_path / "noisy.py",
+        textwrap.dedent(
+            """
+            #!/usr/bin/env python3
+            import sys, time
+            while True:
+                sys.stdout.write('x' * 65536)
+                sys.stdout.flush()
+                time.sleep(0.01)
+            """
+        ),
+    )
+    req = build_request(surface="journal", request_id="req-noisy", source_path=valid_fhr, source_object_id="o", source_revision_id="r")
+    start = time.time()
+    run = run_worker_subprocess(req, worker_python=str(noisy), timeout_s=30, max_stdout_bytes=64 * 1024)
+    elapsed = time.time() - start
+    assert elapsed < 30
+    assert run.stdout_truncated is True
+    with pytest.raises(WorkerExecutionError) as ei:
+        evaluate_run(run)
+    assert ei.value.kind in {"worker-exit", "timeout", "malformed-result"}

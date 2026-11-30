@@ -7,11 +7,16 @@ from pathlib import Path
 
 import pytest
 
-# Ensure src/ is importable when running tests without installation.
+# For local development only: allow running from source checkout when package
+# is not installed. CI/genuine installed-package runs should install the wheel
+# and run outside the source checkout.
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+try:
+    import fair_bioheaders_janeway  # noqa: F401
+except Exception:
+    if str(SRC) not in sys.path:
+        sys.path.insert(0, str(SRC))
 
 
 def _sha512_256(text: str) -> str:

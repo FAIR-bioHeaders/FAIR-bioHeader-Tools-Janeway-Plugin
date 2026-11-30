@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -124,6 +126,12 @@ def _read_bounded(path: Path, limit: int) -> tuple[bytes, bool]:
 
 
 def _kill_process(proc: subprocess.Popen[bytes]) -> None:
+    # Kill process group when possible to clean up descendants.
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
     try:
         proc.kill()
     except Exception:
@@ -146,7 +154,8 @@ def run_worker_subprocess(
     """Execute the worker with bounded subprocess controls.
 
     No shell interpolation is used. stdout/stderr are captured to temp files and
-    read with explicit size bounds. On timeout the child is killed.
+    read with explicit size bounds. On timeout or output/result size overrun the
+    child process group is killed.
     """
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
@@ -167,34 +176,68 @@ def run_worker_subprocess(
             child_env.update(env)
 
         timed_out = False
+        output_limit_exceeded = False
         returncode: int | None = None
-        with stdout_path.open("wb") as stdout_fh, stderr_path.open("wb") as stderr_fh:
-            proc = subprocess.Popen(cmd, stdout=stdout_fh, stderr=stderr_fh, env=child_env, close_fds=True)
+        popen_kwargs: dict[str, Any] = {}
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+            # Defense-in-depth: cap file size the child can create.
+            fsize = max_stdout_bytes + max_stderr_bytes + MAX_RESULT_FILE_BYTES + 1024 * 1024
             try:
-                returncode = proc.wait(timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _kill_process(proc)
-                returncode = proc.returncode
+                import resource
+                def _limit():
+                    try:
+                        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+                    except Exception:
+                        pass
+                popen_kwargs["preexec_fn"] = _limit
+            except Exception:
+                pass
+        with stdout_path.open("wb") as stdout_fh, stderr_path.open("wb") as stderr_fh:
+            proc = subprocess.Popen(cmd, stdout=stdout_fh, stderr=stderr_fh, env=child_env, close_fds=True, **popen_kwargs)
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    returncode = proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        _kill_process(proc)
+                        returncode = proc.returncode
+                        break
+                    # Enforce output/result storage limits during execution.
+                    try:
+                        so = stdout_path.stat().st_size if stdout_path.exists() else 0
+                        se = stderr_path.stat().st_size if stderr_path.exists() else 0
+                        sr = result_path.stat().st_size if result_path.exists() else 0
+                        if so > max_stdout_bytes or se > max_stderr_bytes or sr > MAX_RESULT_FILE_BYTES:
+                            output_limit_exceeded = True
+                            _kill_process(proc)
+                            returncode = proc.returncode
+                            break
+                    except Exception:
+                        pass
 
         stdout, stdout_trunc = _read_bounded(stdout_path, max_stdout_bytes)
         stderr, stderr_trunc = _read_bounded(stderr_path, max_stderr_bytes)
 
         result: VerificationResult | None = None
-        if not timed_out and result_path.exists():
+        if not timed_out and not output_limit_exceeded and result_path.exists():
             size = result_path.stat().st_size
             if size <= MAX_RESULT_FILE_BYTES:
                 try:
                     raw = json.loads(result_path.read_text(encoding="utf-8"))
                     if isinstance(raw, dict) and raw.get("ok") is False and "error" in raw:
-                        # Worker-level contract/input error payload.
                         result = None
                     else:
                         result = VerificationResult.from_dict(raw)
                 except Exception:
                     result = None
-            else:
-                result = None
+        if output_limit_exceeded:
+            # Mark as truncated for diagnosis; evaluate_run will treat as malformed/worker-exit.
+            stderr = (stderr + b"\n[adapter] output/result size limit exceeded").strip()[:max_stderr_bytes]
+            stderr_trunc = True
 
         return WorkerRun(
             request=request,
@@ -203,8 +246,8 @@ def run_worker_subprocess(
             stdout=stdout,
             stderr=stderr,
             timed_out=timed_out,
-            stdout_truncated=stdout_trunc,
-            stderr_truncated=stderr_trunc,
+            stdout_truncated=stdout_trunc or output_limit_exceeded,
+            stderr_truncated=stderr_trunc or output_limit_exceeded,
         )
 
 
@@ -253,10 +296,19 @@ def evaluate_run(run: WorkerRun) -> VerificationResult:
 
     # Ensure result binds to the request source identity.
     src = result.source
-    if src.get("sha256") != run.request.source.sha256 or src.get("size_bytes") != run.request.source.size_bytes:
-        raise WorkerExecutionError("result source identity does not match request", kind="stale")
-    if result.source_observed is None or result.source_observed.sha256 != run.request.source.sha256:
+    for k in ("object_id", "revision_id", "sha256", "size_bytes", "path"):
+        if src.get(k) != getattr(run.request.source, k):
+            raise WorkerExecutionError(f"result source.{k} does not match request", kind="stale")
+    if result.source_observed is None or result.source_observed.sha256 != run.request.source.sha256 or result.source_observed.size_bytes != run.request.source.size_bytes:
         raise WorkerExecutionError("result observed source identity does not match request", kind="stale")
+    if run.request.context is not None:
+        if result.context is None:
+            raise WorkerExecutionError("result missing context identity", kind="malformed-result")
+        for k in ("object_id", "revision_id", "sha256", "size_bytes", "path"):
+            if result.context.get(k) != getattr(run.request.context, k):
+                raise WorkerExecutionError(f"result context.{k} does not match request", kind="stale")
+        if result.context_observed is None or result.context_observed.sha256 != run.request.context.sha256 or result.context_observed.size_bytes != run.request.context.size_bytes:
+            raise WorkerExecutionError("result observed context identity does not match request", kind="stale")
 
     return result
 

@@ -26,3 +26,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+  "contract: pure contract tests (no installed backend required)",
+  "integration: installed Tools-Python/engine integration tests",
+]
