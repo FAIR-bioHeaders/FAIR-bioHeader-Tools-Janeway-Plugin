@@ -21,6 +21,7 @@ from typing import Any, Mapping
 
 from .contract import (
     CONTRACT_VERSION,
+    REQUIRED_LAYER_NAMES,
     ContractError,
     ObjectIdentity,
     VerificationRequest,
@@ -193,31 +194,56 @@ def run_worker_subprocess(
                 popen_kwargs["preexec_fn"] = _limit
             except Exception:
                 pass
-        with stdout_path.open("wb") as stdout_fh, stderr_path.open("wb") as stderr_fh:
-            proc = subprocess.Popen(cmd, stdout=stdout_fh, stderr=stderr_fh, env=child_env, close_fds=True, **popen_kwargs)
-            deadline = time.monotonic() + timeout_s
-            while True:
-                try:
-                    returncode = proc.wait(timeout=0.2)
-                    break
-                except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
-                        timed_out = True
-                        _kill_process(proc)
-                        returncode = proc.returncode
-                        break
-                    # Enforce output/result storage limits during execution.
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            with stdout_path.open("wb") as stdout_fh, stderr_path.open("wb") as stderr_fh:
+                proc = subprocess.Popen(cmd, stdout=stdout_fh, stderr=stderr_fh, env=child_env, close_fds=True, **popen_kwargs)
+                deadline = time.monotonic() + timeout_s
+                while True:
                     try:
-                        so = stdout_path.stat().st_size if stdout_path.exists() else 0
-                        se = stderr_path.stat().st_size if stderr_path.exists() else 0
-                        sr = result_path.stat().st_size if result_path.exists() else 0
-                        if so > max_stdout_bytes or se > max_stderr_bytes or sr > MAX_RESULT_FILE_BYTES:
-                            output_limit_exceeded = True
+                        returncode = proc.wait(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            timed_out = True
                             _kill_process(proc)
                             returncode = proc.returncode
                             break
-                    except Exception:
-                        pass
+                        # Enforce output/result storage limits during execution.
+                        try:
+                            so = stdout_path.stat().st_size if stdout_path.exists() else 0
+                            se = stderr_path.stat().st_size if stderr_path.exists() else 0
+                            sr = result_path.stat().st_size if result_path.exists() else 0
+                            if so > max_stdout_bytes or se > max_stderr_bytes or sr > MAX_RESULT_FILE_BYTES:
+                                output_limit_exceeded = True
+                                _kill_process(proc)
+                                returncode = proc.returncode
+                                break
+                        except Exception:
+                            pass
+        finally:
+            # Always clean up process group after leader exit/exception to prevent
+            # orphaned descendants from escaping deadline/output/resource monitoring.
+            if proc is not None and os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+            if proc is not None:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+
+        # Recheck output/result limits on every exit path (fast-exit included).
+        try:
+            so = stdout_path.stat().st_size if stdout_path.exists() else 0
+            se = stderr_path.stat().st_size if stderr_path.exists() else 0
+            sr = result_path.stat().st_size if result_path.exists() else 0
+            if so > max_stdout_bytes or se > max_stderr_bytes or sr > MAX_RESULT_FILE_BYTES:
+                output_limit_exceeded = True
+        except Exception:
+            pass
 
         stdout, stdout_trunc = _read_bounded(stdout_path, max_stdout_bytes)
         stderr, stderr_trunc = _read_bounded(stderr_path, max_stderr_bytes)
@@ -235,7 +261,6 @@ def run_worker_subprocess(
                 except Exception:
                     result = None
         if output_limit_exceeded:
-            # Mark as truncated for diagnosis; evaluate_run will treat as malformed/worker-exit.
             stderr = (stderr + b"\n[adapter] output/result size limit exceeded").strip()[:max_stderr_bytes]
             stderr_trunc = True
 
@@ -261,6 +286,40 @@ def _assert_current_identity(identity: ObjectIdentity, *, label: str) -> None:
             f"{label} changed after request capture", kind="stale",
             detail={"expected_sha256": identity.sha256, "observed_sha256": digest, "expected_size": identity.size_bytes, "observed_size": size},
         )
+
+
+def _validate_result_contract(result: VerificationResult) -> None:
+    names = [l.name for l in result.layers]
+    required = list(REQUIRED_LAYER_NAMES)
+    missing = [n for n in required if n not in names]
+    dupes = [n for n in sorted(set(names)) if names.count(n) > 1]
+    if missing or dupes:
+        detail: dict[str, Any] = {"missing": missing, "duplicates": dupes, "layers": names}
+        raise WorkerExecutionError(
+            "result layer contract invalid: missing or duplicate required layers",
+            kind="malformed-result",
+            detail=detail,
+        )
+    # Overall consistency: stale/fail/error/unsupported/not-run must not masquerade as pass.
+    statuses = {l.name: l.status for l in result.layers}
+    any_bad = any(l.status in {"fail", "error"} for l in result.layers)
+    if result.overall == "pass":
+        if result.stale or result.errors or any_bad:
+            raise WorkerExecutionError(
+                "contradictory pass result",
+                kind="malformed-result",
+                detail={"overall": result.overall, "stale": result.stale, "errors": result.errors, "statuses": statuses},
+            )
+        if statuses.get("schema") != "pass" or statuses.get("integrity") != "pass" or statuses.get("source_identity") != "pass":
+            raise WorkerExecutionError(
+                "contradictory pass result: core checks not pass",
+                kind="malformed-result",
+                detail={"statuses": statuses},
+            )
+    if result.stale and result.overall == "pass":
+        raise WorkerExecutionError("stale result cannot be pass", kind="malformed-result")
+    if result.overall not in {"pass", "fail", "error", "unsupported", "not-run"}:
+        raise WorkerExecutionError("invalid overall outcome", kind="malformed-result")
 
 
 def evaluate_run(run: WorkerRun) -> VerificationResult:
@@ -310,6 +369,7 @@ def evaluate_run(run: WorkerRun) -> VerificationResult:
         if result.context_observed is None or result.context_observed.sha256 != run.request.context.sha256 or result.context_observed.size_bytes != run.request.context.size_bytes:
             raise WorkerExecutionError("result observed context identity does not match request", kind="stale")
 
+    _validate_result_contract(result)
     return result
 
 

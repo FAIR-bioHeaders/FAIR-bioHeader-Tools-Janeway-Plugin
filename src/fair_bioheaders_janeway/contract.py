@@ -17,6 +17,16 @@ SUPPORTED_CONTRACT_VERSIONS = {CONTRACT_VERSION}
 SURFACES = ("journal", "preprint")
 LAYER_STATUSES = ("pass", "fail", "error", "unsupported", "not-run")
 OVERALL_OUTCOMES = ("pass", "fail", "error", "unsupported", "not-run")
+# Versioned active-layer contract for worker/1. Every successful result must
+# contain exactly these layer names once.
+REQUIRED_LAYER_NAMES = (
+    "source_identity",
+    "schema",
+    "integrity",
+    "parent_links",
+    "projection",
+    "biology",
+)
 
 Surface = Literal["journal", "preprint"]
 LayerStatus = Literal["pass", "fail", "error", "unsupported", "not-run"]

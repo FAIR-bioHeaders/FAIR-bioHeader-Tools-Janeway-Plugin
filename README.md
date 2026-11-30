@@ -92,13 +92,18 @@ posture preserved for later integration.
 ```console
 python3 -m venv .venv
 .venv/bin/pip install -e '.[test]'
-# Install compatible Tools-Python/runtime packages, e.g.:
-# .venv/bin/pip install fair-bioheaders==<version> fair-bioheaders-tools==<version>
+# Runtime prerequisite: PyPI fair-bioheaders==0.14.0 lacks bioheaders.npp_report/_engine.
+# Install the pinned compatible Tools-Python commit before or with this package:
+# .venv/bin/pip install "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@4b877f29222881862e7c653d8c80cb24c430cf3a"
+# Optional Rust engine wheel (pinned immutable release):
+# .venv/bin/pip install fair-bioheaders-tools==0.1.0
 ```
 
-This installs the bounded worker-slice package for local validation. It does not
-install a Janeway plugin into Janeway and does not establish a supported
-production runtime matrix.
+The package metadata pins the compatible Tools-Python commit directly because
+published `fair-bioheaders==0.14.0` does not provide the required `npp_report`
+API. This installs the bounded worker-slice package for local validation only;
+it does not install a Janeway plugin into Janeway and does not establish a
+supported production runtime matrix.
 
 ### Test
 

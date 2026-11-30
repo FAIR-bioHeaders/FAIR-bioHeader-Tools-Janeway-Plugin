@@ -73,6 +73,10 @@ The adapter rejects stale completion when request identity, observed identity, o
 current source/context bytes disagree. A digest match is observed byte identity,
 not proof of immutable storage.
 
+Process-group cleanup is POSIX-scoped (`start_new_session` + `killpg`); on
+Windows the adapter uses process kill/wait only and descendant cleanup is
+best-effort.
+
 ## Fail-closed publication posture (preserved for later integration)
 
 This slice does not implement publication gating. Later integration must preserve
@@ -84,9 +88,13 @@ overrides do not bypass publication gate; revision binding must be rechecked.
 
 ```console
 python3 -m venv .venv
-.venv/bin/pip install -e .[test]
-# Install a compatible fair-bioheaders wheel (and fair-bioheaders-tools when Rust engine is required)
-.venv/bin/pytest -q
+.venv/bin/pip install -e '.[test]'
+# Runtime prerequisite: PyPI fair-bioheaders==0.14.0 lacks bioheaders.npp_report/_engine.
+# The package metadata pins the compatible Tools-Python commit directly:
+# fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@4b877f29222881862e7c653d8c80cb24c430cf3a
+# Optional Rust engine wheel (pinned immutable release):
+# .venv/bin/pip install fair-bioheaders-tools==0.1.0
+BIOHEADERS_ENGINE=rust FHR_REQUIRE_ENGINE=1 .venv/bin/pytest -q
 ```
 
 For installed-package evidence, run tests outside the source checkout with

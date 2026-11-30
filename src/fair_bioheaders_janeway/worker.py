@@ -118,8 +118,27 @@ def _set_engine(require_rust: bool, prov: dict[str, Any]) -> list[str]:
     return errors
 
 
+REQUIRED_LAYER_NAMES = (
+    "source_identity",
+    "schema",
+    "integrity",
+    "parent_links",
+    "projection",
+    "biology",
+)
+
+
 def _layer(name: str, status: str, detail: str | None = None, **diagnostics: Any) -> LayerResult:
     return LayerResult(name=name, status=status, detail=detail, diagnostics=diagnostics)  # type: ignore[arg-type]
+
+
+def _ensure_required_layers(layers: list[LayerResult]) -> list[LayerResult]:
+    present = {l.name for l in layers}
+    out = list(layers)
+    for name in REQUIRED_LAYER_NAMES:
+        if name not in present:
+            out.append(_layer(name, "not-run", "not evaluated in this execution path"))
+    return out
 
 
 def _run_verification(request: VerificationRequest) -> VerificationResult:
@@ -146,7 +165,7 @@ def _run_verification(request: VerificationRequest) -> VerificationResult:
             context=request.context.to_dict() if request.context else None,
             context_observed=None,
             provenance=prov,
-            layers=layers,
+            layers=_ensure_required_layers(layers),
             overall="error",
             stale=False,
             errors=errors,
@@ -180,7 +199,7 @@ def _run_verification(request: VerificationRequest) -> VerificationResult:
             context=request.context.to_dict() if request.context else None,
             context_observed=None,
             provenance=prov,
-            layers=layers,
+            layers=_ensure_required_layers(layers),
             overall="fail",
             stale=True,
             errors=errors,
@@ -223,7 +242,7 @@ def _run_verification(request: VerificationRequest) -> VerificationResult:
                     context=request.context.to_dict(),
                     context_observed=context_observed,
                     provenance=prov,
-                    layers=layers,
+                    layers=_ensure_required_layers(layers),
                     overall="fail",
                     stale=True,
                     errors=errors,
@@ -249,7 +268,7 @@ def _run_verification(request: VerificationRequest) -> VerificationResult:
                 context=request.context.to_dict(),
                 context_observed=None,
                 provenance=prov,
-                layers=layers,
+                layers=_ensure_required_layers(layers),
                 overall="error",
                 stale=False,
                 errors=errors,
@@ -267,7 +286,7 @@ def _run_verification(request: VerificationRequest) -> VerificationResult:
             context=request.context.to_dict() if request.context else None,
             context_observed=context_observed,
             provenance=prov,
-            layers=layers,
+            layers=_ensure_required_layers(layers),
             overall="error",
             stale=False,
             errors=errors,
@@ -288,7 +307,7 @@ def _run_verification(request: VerificationRequest) -> VerificationResult:
             context=request.context.to_dict() if request.context else None,
             context_observed=context_observed,
             provenance=prov,
-            layers=layers,
+            layers=_ensure_required_layers(layers),
             overall="error",
             stale=False,
             errors=errors,
@@ -308,9 +327,90 @@ def _run_verification(request: VerificationRequest) -> VerificationResult:
             context=request.context.to_dict() if request.context else None,
             context_observed=context_observed,
             provenance=prov,
-            layers=layers,
+            layers=_ensure_required_layers(layers),
             overall="error",
             stale=False,
+            errors=errors,
+        )
+
+    # Bind the toolkit report to the captured request bytes. A fresh path read
+    # alone is insufficient: endpoint hashes can be restored after a swapped read.
+    report_input = report.get("input") if isinstance(report, dict) else None
+    if not isinstance(report_input, dict):
+        errors.append("verification report missing input identity")
+        layers.append(_layer("verification", "error", errors[-1]))
+        return VerificationResult(
+            contract_version=CONTRACT_VERSION,
+            request_id=request.request_id,
+            surface=request.surface,
+            source=request.source.to_dict(),
+            source_observed=source_observed,
+            context=request.context.to_dict() if request.context else None,
+            context_observed=context_observed,
+            provenance=prov,
+            layers=_ensure_required_layers(layers),
+            overall="error",
+            stale=False,
+            errors=errors,
+        )
+    reported_sha = str(report_input.get("sha256_physical", ""))
+    reported_size = report_input.get("bytes_physical")
+    if reported_size is None:
+        reported_size = report_input.get("bytes")
+    if reported_size is None:
+        reported_size = report_input.get("size_bytes")
+    reported_stable = report_input.get("stable_during_report")
+    prov["report_input_sha256_physical"] = reported_sha
+    prov["report_input_bytes_physical"] = reported_size
+    prov["report_input_stable_during_report"] = reported_stable
+    if reported_sha != request.source.sha256 or reported_size != request.source.size_bytes:
+        stale = True
+        errors.append(
+            "verification report identity does not match request: "
+            f"expected sha256={request.source.sha256} size={request.source.size_bytes}, "
+            f"got sha256={reported_sha} size={reported_size}"
+        )
+        layers.append(
+            _layer(
+                "report_input_identity",
+                "fail",
+                "toolkit report captured bytes differ from requested identity",
+                expected_sha256=request.source.sha256,
+                observed_sha256=reported_sha,
+                expected_size=request.source.size_bytes,
+                observed_size=reported_size,
+            )
+        )
+        return VerificationResult(
+            contract_version=CONTRACT_VERSION,
+            request_id=request.request_id,
+            surface=request.surface,
+            source=request.source.to_dict(),
+            source_observed=source_observed,
+            context=request.context.to_dict() if request.context else None,
+            context_observed=context_observed,
+            provenance=prov,
+            layers=_ensure_required_layers(layers),
+            overall="fail",
+            stale=True,
+            errors=errors,
+        )
+    if reported_stable is not True:
+        stale = True
+        errors.append("verification report was not stable during capture")
+        layers.append(_layer("report_input_identity", "fail", "toolkit report indicates unstable capture"))
+        return VerificationResult(
+            contract_version=CONTRACT_VERSION,
+            request_id=request.request_id,
+            surface=request.surface,
+            source=request.source.to_dict(),
+            source_observed=source_observed,
+            context=request.context.to_dict() if request.context else None,
+            context_observed=context_observed,
+            provenance=prov,
+            layers=_ensure_required_layers(layers),
+            overall="fail",
+            stale=True,
             errors=errors,
         )
 
@@ -389,7 +489,7 @@ def _run_verification(request: VerificationRequest) -> VerificationResult:
         context=request.context.to_dict() if request.context else None,
         context_observed=context_observed,
         provenance=prov,
-        layers=layers,
+        layers=_ensure_required_layers(layers),
         overall=overall,  # type: ignore[arg-type]
         stale=stale,
         errors=errors,
@@ -420,7 +520,7 @@ def _write_result(path: Path, result: VerificationResult) -> None:
             context=result.context,
             context_observed=result.context_observed,
             provenance={"worker_contract_version": CONTRACT_VERSION, "result_truncated": True},
-            layers=[_layer("worker", "error", "result exceeded MAX_RESULT_BYTES")],
+            layers=_ensure_required_layers([_layer("worker", "error", "result exceeded MAX_RESULT_BYTES")]),
             overall="error",
             stale=result.stale,
             errors=list(result.errors) + ["result exceeded MAX_RESULT_BYTES"],
