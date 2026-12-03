@@ -42,7 +42,8 @@ jobs:
           /tmp/fbh-ci-env/bin/python -m pip install \
             "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@4b877f29222881862e7c653d8c80cb24c430cf3a" \
             "fair-bioheaders-tools==0.1.0" \
-            "pytest>=7,<10"
+            "pytest>=7,<10" \
+            "Django>=4.2,<6.0"
           /tmp/fbh-ci-env/bin/python -m pip install dist/fair_bioheaders_janeway-*.whl
 
       - name: Verify installed packages are outside source checkout
@@ -76,6 +77,19 @@ jobs:
           /tmp/fbh-ci-env/bin/python -m pytest -m contract -q -ra 2>&1 | tee "$out"
           if grep -Eq "[0-9]+ skipped|SKIPPED" "$out"; then
             echo "Contract tests were skipped" >&2
+            exit 1
+          fi
+
+      - name: Run route integration tests outside source checkout (#15 slice)
+        run: |
+          set -euo pipefail
+          TESTDIR=$(mktemp -d /tmp/fbh-route-tests.XXXXXX)
+          cp -R tests "$TESTDIR/tests"
+          cd "$TESTDIR"
+          out=$(mktemp)
+          /tmp/fbh-ci-env/bin/python -m pytest tests/routes -q -ra 2>&1 | tee "$out"
+          if grep -Eq "[0-9]+ skipped|SKIPPED" "$out"; then
+            echo "Route integration tests were skipped" >&2
             exit 1
           fi
 
