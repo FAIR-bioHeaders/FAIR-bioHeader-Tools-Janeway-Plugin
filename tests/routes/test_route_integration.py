@@ -288,7 +288,7 @@ if HAS_DJANGO:
             self.assertTrue(sub.attached_file_failure)
             self.assertEqual(sub.approval_status, STATUS_FAIL)
             self.assertEqual(sub.optional_verified_badge_status, STATUS_INVALIDATED)
-            self.assertTrue(FHVerificationRecord.objects.filter(submission=sub).exists())
+            # Pre-dispatch stale guard may reject before worker run; either way no pass.
 
         @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
         def test_metadata_change_invalidates_evidence(self):
@@ -389,3 +389,121 @@ if HAS_DJANGO:
             rec = FHVerificationRecord.objects.filter(submission=sub).latest("created_at")
             self.assertEqual(rec.overall, STATUS_PASS)
             self.assertEqual(rec.source_sha256, sha)
+
+
+    class CopilotRegressionTests(TestCase):
+        @override_settings(FHJ_ENABLE_FORM_ROUTE=True, FHJ_ENABLE_HYBRID_ROUTE=False, FHJ_ENABLE_REFERENCE_ROUTE=False)
+        def test_form_route_rejects_external_connection(self):
+            actor = actor_submit_all()
+            with self.assertRaises(Exception):
+                create_submission(actor, SubmissionInput(
+                    route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
+                    metadata_source=METADATA_GENERATED, connection_mode=CONNECTION_EXTERNAL,
+                    external_reference="doi:10.1/example",
+                    generated_metadata={"title": "x"},
+                ))
+
+        def test_not_run_contract_spelling_is_blocking(self):
+            import tempfile
+            from fair_bioheaders_janeway.routes.models import RouteSubmission
+            sub = RouteSubmission(
+                route=ROUTE_FORM, metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
+                surface="journal", host_object_id="a1", host_revision_id="r1",
+                verification_status="not-run", optional_verified_badge_allowed=True,
+                optional_verified_badge_status=STATUS_INVALIDATED,
+                table_status="pending_dependency", download_status="pending_dependency",
+            )
+            blockers = publication_blockers(sub)
+            self.assertTrue(any("not-run" in b for b in blockers))
+
+        @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
+        def test_replaced_source_before_dispatch_is_stale(self):
+            actor = actor_submit_all()
+            import tempfile
+            td = tempfile.mkdtemp()
+            p = Path(td) / "ok.fhr.fasta"
+            make_valid_fhr_fasta(p, genome="Original")
+            sha, size = _sha256(p)
+            sub = create_submission(actor, SubmissionInput(
+                route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
+                metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
+                source_path=str(p), source_object_id="obj1", source_revision_id="rev1",
+                source_sha256=sha, source_size_bytes=size,
+            ))
+            # Replace with different valid file at same path before dispatch.
+            make_valid_fhr_fasta(p, genome="ReplacedGenome")
+            sub = dispatch_verification(sub.pk, actor=actor)
+            self.assertEqual(sub.verification_status, STATUS_STALE)
+            self.assertTrue(sub.attached_file_failure)
+            self.assertEqual(sub.approval_status, STATUS_FAIL)
+
+        @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
+        def test_replaced_context_before_dispatch_is_stale(self):
+            actor = actor_submit_all()
+            import tempfile
+            td = tempfile.mkdtemp()
+            p = Path(td) / "ok.fhr.fasta"
+            make_valid_fhr_fasta(p)
+            sha, size = _sha256(p)
+            ctx = Path(td) / "ctx.json"
+            ctx.write_text("{}", encoding="utf-8")
+            csha, csize = _sha256(ctx)
+            sub = create_submission(actor, SubmissionInput(
+                route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
+                metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
+                source_path=str(p), source_object_id="obj1", source_revision_id="rev1",
+                source_sha256=sha, source_size_bytes=size,
+                context_path=str(ctx), context_object_id="ctx1", context_revision_id="crev1",
+                context_sha256=csha, context_size_bytes=csize,
+            ))
+            ctx.write_text("{\"replaced\":true}", encoding="utf-8")
+            sub = dispatch_verification(sub.pk, actor=actor)
+            self.assertEqual(sub.verification_status, STATUS_STALE)
+            self.assertTrue(sub.attached_file_failure)
+
+        @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
+        def test_worker_launch_failure_does_not_leave_stale_pass(self):
+            actor = actor_submit_all()
+            import tempfile
+            td = tempfile.mkdtemp()
+            p = Path(td) / "ok.fhr.fasta"
+            make_valid_fhr_fasta(p)
+            sha, size = _sha256(p)
+            sub = create_submission(actor, SubmissionInput(
+                route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
+                metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
+                source_path=str(p), source_object_id="obj1", source_revision_id="rev1",
+                source_sha256=sha, source_size_bytes=size,
+            ))
+            # First get a pass
+            sub = dispatch_verification(sub.pk, actor=actor)
+            self.assertEqual(sub.verification_status, STATUS_PASS)
+            # Now force worker launch failure; must not leave stale pass
+            sub = dispatch_verification(sub.pk, actor=actor, worker_python="/no/such/python-binary")
+            self.assertNotEqual(sub.verification_status, STATUS_PASS)
+            self.assertTrue(sub.attached_file_failure)
+            self.assertEqual(sub.approval_status, STATUS_FAIL)
+            self.assertEqual(sub.optional_verified_badge_status, STATUS_INVALIDATED)
+
+        @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
+        def test_form_generated_local_file_pass_downgraded_to_unsupported(self):
+            pytest.importorskip("bioheaders")
+            actor = actor_submit_all()
+            import tempfile
+            td = tempfile.mkdtemp()
+            p = Path(td) / "ok.fhr.fasta"
+            make_valid_fhr_fasta(p)
+            sha, size = _sha256(p)
+            sub = create_submission(actor, SubmissionInput(
+                route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
+                metadata_source=METADATA_GENERATED, connection_mode=CONNECTION_LOCAL,
+                source_path=str(p), source_object_id="obj1", source_revision_id="rev1",
+                source_sha256=sha, source_size_bytes=size,
+                generated_metadata={"title": "draft"},
+            ))
+            sub = dispatch_verification(sub.pk, actor=actor)
+            self.assertEqual(sub.verification_status, STATUS_UNSUPPORTED)
+            self.assertEqual(sub.approval_status, STATUS_FAIL)
+            self.assertFalse(sub.optional_verified_badge_allowed)
+            self.assertEqual(sub.optional_verified_badge_status, STATUS_INVALIDATED)
+            self.assertIn("file-only pass is insufficient", sub.verification_detail)

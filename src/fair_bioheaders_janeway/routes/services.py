@@ -112,6 +112,8 @@ def _validate_input(data: SubmissionInput) -> None:
 
     if data.route == ROUTE_FORM and data.metadata_source not in {METADATA_GENERATED, METADATA_SUPPLIED, METADATA_EMBEDDED}:
         raise RouteServiceError("form route requires form-generated, supplied, or embedded metadata")
+    if data.route == ROUTE_FORM and data.connection_mode == CONNECTION_EXTERNAL:
+        raise RouteServiceError("form route cannot use external connection; use hybrid or reference route")
     if data.route == ROUTE_REFERENCE and data.metadata_source == METADATA_GENERATED:
         raise RouteServiceError("reference route cannot generate metadata through form")
     if data.route == ROUTE_HYBRID:
@@ -397,6 +399,73 @@ def dispatch_verification(
         sub.save()
         return sub
 
+    # Pre-dispatch stale guard: stored revision identity must match current bytes.
+    try:
+        observed_sha, observed_size = _sha256_file(sub.source_path)
+    except Exception as exc:
+        sub.attached_file_failure = True
+        sub.verification_status = STATUS_ERROR
+        sub.verification_detail = f"source read failed before dispatch: {type(exc).__name__}: {exc}"
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: source unreadable before dispatch"
+        sub.optional_verified_badge_status = STATUS_INVALIDATED
+        _set_dependency_placeholders(sub, reason="source unreadable before dispatch")
+        sub.save()
+        return sub
+    if not sub.source_sha256 or sub.source_size_bytes is None:
+        sub.attached_file_failure = True
+        sub.verification_status = STATUS_FAIL
+        sub.verification_detail = "missing stored source digest/size; fail-closed"
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: missing stored source identity"
+        sub.optional_verified_badge_status = STATUS_INVALIDATED
+        _set_dependency_placeholders(sub, reason="missing stored source identity")
+        sub.save()
+        return sub
+    if observed_sha != sub.source_sha256.lower() or observed_size != sub.source_size_bytes:
+        sub.attached_file_failure = True
+        sub.verification_status = STATUS_STALE
+        sub.verification_detail = "source bytes changed since captured revision; dispatch rejected"
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: stale source identity"
+        sub.optional_verified_badge_status = STATUS_INVALIDATED
+        _set_dependency_placeholders(sub, reason="stale source identity")
+        sub.save()
+        return sub
+    if sub.context_path:
+        if not sub.context_sha256 or sub.context_size_bytes is None:
+            sub.attached_file_failure = True
+            sub.verification_status = STATUS_FAIL
+            sub.verification_detail = "missing stored context digest/size; fail-closed"
+            sub.approval_status = STATUS_FAIL
+            sub.approval_detail = "blocked: missing stored context identity"
+            sub.optional_verified_badge_status = STATUS_INVALIDATED
+            _set_dependency_placeholders(sub, reason="missing stored context identity")
+            sub.save()
+            return sub
+        try:
+            ctx_sha, ctx_size = _sha256_file(sub.context_path)
+        except Exception as exc:
+            sub.attached_file_failure = True
+            sub.verification_status = STATUS_ERROR
+            sub.verification_detail = f"context read failed before dispatch: {type(exc).__name__}: {exc}"
+            sub.approval_status = STATUS_FAIL
+            sub.approval_detail = "blocked: context unreadable before dispatch"
+            sub.optional_verified_badge_status = STATUS_INVALIDATED
+            _set_dependency_placeholders(sub, reason="context unreadable before dispatch")
+            sub.save()
+            return sub
+        if ctx_sha != sub.context_sha256.lower() or ctx_size != sub.context_size_bytes:
+            sub.attached_file_failure = True
+            sub.verification_status = STATUS_STALE
+            sub.verification_detail = "context bytes changed since captured revision; dispatch rejected"
+            sub.approval_status = STATUS_FAIL
+            sub.approval_detail = "blocked: stale context identity"
+            sub.optional_verified_badge_status = STATUS_INVALIDATED
+            _set_dependency_placeholders(sub, reason="stale context identity")
+            sub.save()
+            return sub
+
     request_id = f"fhj15-{sub.pk}-{uuid.uuid4().hex[:12]}"
     try:
         req = build_request(
@@ -421,11 +490,12 @@ def dispatch_verification(
         sub.save()
         return sub
 
-    run = run_worker_subprocess(req, worker_python=worker_python, timeout_s=timeout_s)
     try:
+        run = run_worker_subprocess(req, worker_python=worker_python, timeout_s=timeout_s)
         result = evaluate_run(run)
     except Exception as exc:
         # evaluate_run raises for stale/malformed/timeout/exit - treat as blocking.
+        # run_worker_subprocess launch failures are also blocking and must not leave stale pass evidence.
         kind = getattr(exc, "kind", "error")
         detail = getattr(exc, "detail", {}) or {}
         if kind == "stale":
@@ -474,19 +544,32 @@ def dispatch_verification(
         errors=list(result.errors),
     )
 
-    sub.verification_status = result.overall
-    sub.verification_detail = "; ".join(result.errors) if result.errors else f"worker overall={result.overall}"
-    sub.attached_file_failure = result.overall in {STATUS_FAIL, STATUS_ERROR, STATUS_STALE}
+    effective_overall = result.overall
+    detail_parts = [f"worker overall={result.overall}"]
+    if result.errors:
+        detail_parts = list(result.errors)
+    # Form-generated metadata cannot be claimed as verified pass on file-only verification.
+    # Shared metadata validation must go through Tools-Python/Rust APIs; this bounded slice
+    # does not duplicate semantic validation. Fail closed.
+    if result.overall == STATUS_PASS and sub.metadata_source == METADATA_GENERATED:
+        effective_overall = STATUS_UNSUPPORTED
+        detail_parts.append(
+            "generated metadata present but shared Tools-Python metadata validation is not wired in this bounded slice; file-only pass is insufficient"
+        )
+
+    sub.verification_status = effective_overall
+    sub.verification_detail = "; ".join(detail_parts)
+    sub.attached_file_failure = effective_overall in {STATUS_FAIL, STATUS_ERROR, STATUS_STALE}
     # Form-generated metadata never gets optional verified badge.
     if sub.metadata_source == METADATA_GENERATED:
         sub.optional_verified_badge_allowed = False
         sub.optional_verified_badge_status = STATUS_INVALIDATED
     else:
         sub.optional_verified_badge_allowed = True
-        sub.optional_verified_badge_status = STATUS_PASS if result.overall == STATUS_PASS else STATUS_INVALIDATED
+        sub.optional_verified_badge_status = STATUS_PASS if effective_overall == STATUS_PASS else STATUS_INVALIDATED
 
     # Required checks still gate publication.
-    if result.overall == STATUS_PASS:
+    if effective_overall == STATUS_PASS:
         sub.approval_status = STATUS_PENDING  # editorial/publication still separate
         sub.approval_detail = "verification passed; publication approval still required"
     else:
@@ -494,8 +577,8 @@ def dispatch_verification(
         sub.approval_detail = "blocked: required verification did not pass"
 
     # #17 remains pending/invalidated; no table-derived download claimed.
-    _set_dependency_placeholders(sub, reason="verification updated; #17 pending" if result.overall != STATUS_PASS else None)
-    if result.overall == STATUS_PASS:
+    _set_dependency_placeholders(sub, reason="verification updated; #17 pending" if effective_overall != STATUS_PASS else None)
+    if effective_overall == STATUS_PASS:
         sub.table_status = "pending_dependency"
         sub.download_status = "pending_dependency"
         sub.table_detail = "verification passed; pending_dependency:#17 table download not implemented"
