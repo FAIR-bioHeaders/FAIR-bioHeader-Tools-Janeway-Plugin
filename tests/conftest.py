@@ -41,6 +41,7 @@ def pytest_configure(config):
                 DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
                 USE_TZ=True,
                 DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+                MIGRATION_MODULES={"fhj_routes": None},
                 FHJ_ENABLE_FORM_ROUTE=False,
                 FHJ_ENABLE_REFERENCE_ROUTE=False,
                 FHJ_ENABLE_HYBRID_ROUTE=False,
