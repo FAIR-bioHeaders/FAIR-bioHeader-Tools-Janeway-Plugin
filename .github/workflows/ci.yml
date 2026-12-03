@@ -43,7 +43,8 @@ jobs:
             "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@4b877f29222881862e7c653d8c80cb24c430cf3a" \
             "fair-bioheaders-tools==0.1.0" \
             "pytest>=7,<10" \
-            "Django>=4.2,<6.0"
+            "Django>=4.2,<6.0" \
+            "pytest-django>=4.8,<5"
           /tmp/fbh-ci-env/bin/python -m pip install dist/fair_bioheaders_janeway-*.whl
 
       - name: Verify installed packages are outside source checkout
