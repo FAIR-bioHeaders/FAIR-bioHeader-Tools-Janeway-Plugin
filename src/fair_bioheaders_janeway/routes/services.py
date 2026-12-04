@@ -9,6 +9,7 @@ verification remains in Tools-Python/Rust through the existing worker.
 from __future__ import annotations
 
 import hashlib
+import os
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -29,6 +30,7 @@ from .enums import (
     ROUTE_FORM,
     ROUTE_HYBRID,
     ROUTE_REFERENCE,
+    STATUS_DEMO_AVAILABLE,
     STATUS_ERROR,
     STATUS_FAIL,
     STATUS_INVALIDATED,
@@ -41,6 +43,14 @@ from .enums import (
 from .models import FHVerificationRecord, RouteSubmission
 from .permissions import Actor, require_perm, require_route_submit_permission, PERM_MANAGE_VERIFICATION
 from .settings import get_route_capabilities, require_route_enabled
+from .source import SourceUnavailable, metadata_snapshot, source_snapshot
+from . import records
+
+# Contract version of the detached metadata-document check. It is a plugin-local
+# check, not the bounded worker contract: the connected data file of a detached
+# submission carries no FH* header for the worker to check, so the shared
+# toolkit is called directly for the schema and file-bound checksum work.
+DETACHED_CHECK_CONTRACT_VERSION = "fair-bioheaders-janeway-detached-check/1"
 
 
 class RouteServiceError(ValueError):
@@ -71,6 +81,14 @@ class SubmissionInput:
     external_reference: str | None = None
     external_selected_file_id: str | None = None
     generated_metadata: dict[str, Any] | None = None
+    # detached metadata document (a supplied FH* record submitted separately
+    # from the data file it describes)
+    metadata_path: str | None = None
+    metadata_object_id: str | None = None
+    metadata_revision_id: str | None = None
+    metadata_sha256: str | None = None
+    metadata_size_bytes: int | None = None
+    metadata_media_type: str | None = None
 
 
 def _sha256_file(path: str) -> tuple[str, int]:
@@ -96,6 +114,12 @@ def _normalize_source_fields(data: SubmissionInput) -> dict[str, Any]:
         "context_sha256": (data.context_sha256 or "").lower(),
         "context_size_bytes": data.context_size_bytes,
         "context_path": data.context_path or "",
+        "metadata_object_id": data.metadata_object_id or "",
+        "metadata_revision_id": data.metadata_revision_id or "",
+        "metadata_sha256": (data.metadata_sha256 or "").lower(),
+        "metadata_size_bytes": data.metadata_size_bytes,
+        "metadata_path": data.metadata_path or "",
+        "metadata_media_type": data.metadata_media_type or "",
     }
     return fields
 
@@ -135,6 +159,19 @@ def _validate_input(data: SubmissionInput) -> None:
             raise RouteServiceError("external connection requires external_reference")
         # #16 exact selection is a separate dependency; do not silently pick.
 
+    # A detached metadata document is only meaningful for a supplied record that
+    # is submitted next to a connected data file. It must carry its own
+    # revision identity, so a changed document invalidates the evidence.
+    if data.metadata_path:
+        if data.metadata_source != METADATA_SUPPLIED:
+            raise RouteServiceError("a detached metadata document requires supplied metadata")
+        if not data.metadata_object_id or not data.metadata_revision_id:
+            raise RouteServiceError("a detached metadata document requires object/revision identity")
+        if data.connection_mode == CONNECTION_NONE:
+            raise RouteServiceError("a detached metadata document requires a connected data file")
+        if not os.path.isfile(data.metadata_path):
+            raise RouteServiceError("the detached metadata document is not a readable file")
+
 
 def _badge_policy(metadata_source: str) -> tuple[bool, str]:
     # Form-generated metadata has no optional verified badge, including hybrid.
@@ -168,12 +205,19 @@ def _initial_status_for_connection(data: SubmissionInput) -> dict[str, Any]:
 
 
 def _set_dependency_placeholders(submission: RouteSubmission, *, reason: str | None = None) -> None:
-    # #17 is pending for this bounded slice; invalidation keeps it honest.
-    prefix = f"invalidated: {reason}; " if reason else ""
-    submission.table_status = "invalidated" if reason else "pending_dependency"
-    submission.download_status = "invalidated" if reason else "pending_dependency"
-    submission.table_detail = f"{prefix}pending_dependency:#17 table download not implemented"
-    submission.download_detail = f"{prefix}pending_dependency:#17 table-derived download not implemented"
+    # The bounded slice renders the table and its table-derived download, but
+    # the #17 production integration is still open. Invalidation keeps the
+    # dependency honest: invalidated evidence is not presented as available.
+    if reason:
+        submission.table_status = "invalidated"
+        submission.download_status = "invalidated"
+        submission.table_detail = f"invalidated: {reason}; pending_dependency:#17 production integration"
+        submission.download_detail = f"invalidated: {reason}; pending_dependency:#17 production integration"
+    else:
+        submission.table_status = STATUS_DEMO_AVAILABLE
+        submission.download_status = STATUS_DEMO_AVAILABLE
+        submission.table_detail = "bounded_demo_table_available; pending_dependency:#17 production integration"
+        submission.download_detail = "bounded_demo_download_available; pending_dependency:#17 production integration"
 
 
 @transaction.atomic
@@ -186,6 +230,13 @@ def create_submission(actor: Actor, data: SubmissionInput) -> RouteSubmission:
     badge_allowed, badge_status = _badge_policy(data.metadata_source)
     status = _initial_status_for_connection(data)
     fields = _normalize_source_fields(data)
+
+    # Capture the detached metadata document's byte identity at submission, so
+    # a later change of the document is detected instead of silently used.
+    if data.metadata_path and not fields["metadata_sha256"]:
+        digest, size = _sha256_file(data.metadata_path)
+        fields["metadata_sha256"] = digest
+        fields["metadata_size_bytes"] = size
 
     submission = RouteSubmission.objects.create(
         route=data.route,
@@ -330,6 +381,56 @@ def apply_metadata_change(
 
 
 @transaction.atomic
+def apply_detached_metadata_change(
+    submission_id: int,
+    *,
+    actor: Actor,
+    new_metadata_path: str | None,
+    new_metadata_object_id: str | None = None,
+    new_metadata_revision_id: str | None = None,
+    new_metadata_sha256: str | None = None,
+    new_metadata_size_bytes: int | None = None,
+    reason: str = "detached metadata document changed",
+) -> RouteSubmission:
+    """Apply a detached metadata document change and invalidate its evidence.
+
+    The document carries the file-bound checksum of the data file it describes,
+    so replacing it invalidates the table, the download and the badge.
+    """
+    require_perm(actor, PERM_MANAGE_VERIFICATION)
+    sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
+    path = new_metadata_path or ""
+    digest = (new_metadata_sha256 or "").lower()
+    size = new_metadata_size_bytes
+    if path and not digest:
+        digest, size = _sha256_file(path)
+    old_identity = (
+        sub.metadata_object_id,
+        sub.metadata_revision_id,
+        sub.metadata_sha256,
+        sub.metadata_size_bytes,
+        sub.metadata_path,
+    )
+    new_identity = (
+        new_metadata_object_id or "",
+        new_metadata_revision_id or "",
+        digest,
+        size,
+        path,
+    )
+    if old_identity == new_identity:
+        return sub
+
+    sub.metadata_object_id = new_identity[0]
+    sub.metadata_revision_id = new_identity[1]
+    sub.metadata_sha256 = new_identity[2]
+    sub.metadata_size_bytes = new_identity[3]
+    sub.metadata_path = new_identity[4]
+    _apply_invalidation(sub, reason=reason)
+    return sub
+
+
+@transaction.atomic
 def apply_route_disabled(submission_id: int, *, actor: Actor, route: str) -> RouteSubmission:
     """Preserve existing submission but mark route-disabled state.
 
@@ -349,6 +450,173 @@ def apply_route_disabled(submission_id: int, *, actor: Actor, route: str) -> Rou
     _set_dependency_placeholders(sub, reason="route disabled")
     sub.save()
     return sub
+
+
+def _layer(name: str, status: str, detail: str) -> dict[str, Any]:
+    return {"name": name, "status": status, "detail": detail, "diagnostics": {}}
+
+
+def _detached_provenance() -> dict[str, Any]:
+    """Record which shared toolkit produced the detached check's evidence."""
+    provenance: dict[str, Any] = {
+        "tool": "fair-bioheaders",
+        "execution_note": (
+            "schema validation and the file-bound checksum recomputation ran through the "
+            "installed Tools-Python API in the Janeway process; the plugin implements no "
+            "FH* rule of its own."
+        ),
+    }
+    try:
+        import importlib.metadata as md
+
+        provenance["fair_bioheaders_version"] = md.version("fair-bioheaders")
+    except Exception as exc:  # pragma: no cover - packaging dependent
+        provenance["fair_bioheaders_version"] = None
+        provenance["fair_bioheaders_version_error"] = f"{type(exc).__name__}: {exc}"
+    return provenance
+
+
+@transaction.atomic
+def _dispatch_detached_verification(submission: RouteSubmission) -> RouteSubmission:
+    """Verify a detached metadata document against the connected data file.
+
+    The connected data file of a detached submission carries no FH* header, so
+    the bounded worker's carrier checks do not apply to it. The correspondence
+    is established here with the shared toolkit: the document must be schema
+    valid, and the file-bound checksum it declares must equal the checksum the
+    shared toolkit recomputes over the canonical combination of the approved
+    values and the connected data bytes. A mismatch means the supplied
+    document does not describe the connected file, and no pass is recorded.
+    """
+    request_id = f"fhj15-{submission.pk}-{uuid.uuid4().hex[:12]}"
+    layers: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    # 1. The metadata document must still be the captured revision. The
+    #    snapshot refuses changed bytes, so the checks below run on the same
+    #    revision that was captured.
+    metadata_status = "fail"
+    metadata_detail = ""
+    values: dict[str, Any] = {}
+    try:
+        with metadata_snapshot(submission) as document:
+            kind = records.metadata_kind(submission.metadata_path)
+            values = records.record_values(records.read_record_stream(document, kind))
+    except SourceUnavailable as exc:
+        metadata_detail = str(exc)
+    except records.RecordError as exc:
+        metadata_detail = str(exc)
+    except Exception as exc:
+        metadata_detail = f"metadata document read failed: {type(exc).__name__}: {exc}"
+    else:
+        metadata_status = "pass"
+        metadata_detail = "detached metadata document matches the captured revision"
+    layers.append(_layer("metadata_identity", metadata_status, metadata_detail))
+
+    # 2. The document's values must be schema valid (shared validator).
+    schema_status = "fail"
+    schema_detail = ""
+    if metadata_status == "pass":
+        schema_status, schema_detail = records.validate_values(values)
+    else:
+        schema_detail = "metadata document identity not established"
+    layers.append(_layer("schema", schema_status, schema_detail))
+
+    # 3. The declared file-bound checksum must match the connected data bytes.
+    integrity_status = "fail"
+    integrity_detail = ""
+    declared = records.declared_checksum(values)
+    if schema_status == "pass" and values:
+        try:
+            with source_snapshot(submission) as data:
+                computed = records.combined_file_bound_checksum_from_stream(
+                    data, values, records.carrier_kind(submission.source_path)
+                )
+        except (SourceUnavailable, records.RecordError) as exc:
+            integrity_detail = str(exc)
+        else:
+            if not declared:
+                integrity_detail = "the metadata document declares no file-bound checksum"
+            elif computed == declared:
+                integrity_status = "pass"
+                integrity_detail = (
+                    "the declared file-bound checksum matches the file-bound checksum "
+                    "recomputed over the connected data bytes"
+                )
+            else:
+                integrity_detail = (
+                    "the declared file-bound checksum does not match the file-bound "
+                    "checksum recomputed over the connected data bytes"
+                )
+    else:
+        integrity_detail = "metadata schema not established"
+    layers.append(_layer("integrity", integrity_status, integrity_detail))
+
+    # Layers outside this bounded slice keep their honest state.
+    layers.append(_layer("parent_links", "not-run", "not requested by this bounded slice"))
+    layers.append(_layer("projection", "unsupported", "projection/publication integration is outside this bounded slice"))
+    layers.append(_layer("biology", "not-run", "biological checks are outside this bounded slice"))
+
+    decisive = [layers[0]["status"], layers[1]["status"], layers[2]["status"]]
+    if any(status in {"fail", "error"} for status in decisive):
+        overall = STATUS_FAIL
+    else:
+        overall = STATUS_PASS
+
+    result = {
+        "contract_version": DETACHED_CHECK_CONTRACT_VERSION,
+        "request_id": request_id,
+        "surface": submission.surface,
+        "source": {
+            "object_id": submission.source_object_id,
+            "revision_id": submission.source_revision_id,
+            "sha256": submission.source_sha256,
+            "size_bytes": submission.source_size_bytes,
+        },
+        "metadata": {
+            "object_id": submission.metadata_object_id,
+            "revision_id": submission.metadata_revision_id,
+            "sha256": submission.metadata_sha256,
+            "size_bytes": submission.metadata_size_bytes,
+        },
+        "provenance": _detached_provenance(),
+        "layers": layers,
+        "overall": overall,
+        "stale": False,
+        "errors": errors,
+    }
+
+    FHVerificationRecord.objects.create(
+        submission=submission,
+        contract_version=DETACHED_CHECK_CONTRACT_VERSION,
+        request_id=request_id,
+        surface=submission.surface,
+        source_sha256=submission.source_sha256,
+        source_size_bytes=submission.source_size_bytes,
+        context_sha256="",
+        context_size_bytes=None,
+        overall=overall,
+        stale=False,
+        result_json=result,
+        errors=errors,
+    )
+
+    submission.verification_status = overall
+    submission.verification_detail = "; ".join(
+        layer["detail"] for layer in layers[:3] if layer["status"] != "pass"
+    ) or "detached metadata document corresponds to the connected data file"
+    submission.attached_file_failure = overall != STATUS_PASS
+    submission.optional_verified_badge_allowed = True
+    submission.optional_verified_badge_status = STATUS_PASS if overall == STATUS_PASS else STATUS_INVALIDATED
+    if overall == STATUS_PASS:
+        submission.approval_status = STATUS_PENDING
+        submission.approval_detail = "verification passed; publication approval still required"
+    else:
+        submission.approval_status = STATUS_FAIL
+        submission.approval_detail = "blocked: the supplied metadata document does not correspond to the connected data file"
+    _set_dependency_placeholders(submission, reason=None)
+    submission.save()
+    return submission
 
 
 @transaction.atomic
@@ -466,6 +734,13 @@ def dispatch_verification(
             sub.save()
             return sub
 
+    if sub.metadata_source == METADATA_SUPPLIED and sub.metadata_path:
+        # Detached metadata document: the connected data file carries no FH*
+        # header for the worker to check, so the correspondence between the
+        # separately supplied document and the connected bytes is established
+        # with the shared toolkit instead.
+        return _dispatch_detached_verification(sub)
+
     request_id = f"fhj15-{sub.pk}-{uuid.uuid4().hex[:12]}"
     try:
         req = build_request(
@@ -579,10 +854,10 @@ def dispatch_verification(
     # #17 remains pending/invalidated; no table-derived download claimed.
     _set_dependency_placeholders(sub, reason="verification updated; #17 pending" if effective_overall != STATUS_PASS else None)
     if effective_overall == STATUS_PASS:
-        sub.table_status = "pending_dependency"
-        sub.download_status = "pending_dependency"
-        sub.table_detail = "verification passed; pending_dependency:#17 table download not implemented"
-        sub.download_detail = "verification passed; pending_dependency:#17 table-derived download not implemented"
+        sub.table_status = STATUS_DEMO_AVAILABLE
+        sub.download_status = STATUS_DEMO_AVAILABLE
+        sub.table_detail = "bounded_demo_table_available; pending_dependency:#17 production integration"
+        sub.download_detail = "bounded_demo_download_available; pending_dependency:#17 production integration"
     sub.save()
     return sub
 
@@ -603,6 +878,6 @@ def publication_blockers(submission: RouteSubmission) -> list[str]:
     if submission.metadata_source == METADATA_GENERATED and submission.optional_verified_badge_allowed:
         blockers.append("badge_policy_violation")
     # #17 download acceptance missing - do not claim complete #15.
-    if submission.table_status in {"pending_dependency", "invalidated"} or submission.download_status in {"pending_dependency", "invalidated"}:
+    if submission.table_status in {"pending_dependency", "invalidated", STATUS_DEMO_AVAILABLE} or submission.download_status in {"pending_dependency", "invalidated", STATUS_DEMO_AVAILABLE}:
         blockers.append("table_download_pending:#17")
     return blockers
