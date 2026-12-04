@@ -188,7 +188,13 @@ def latest_verification_report_html(submission: RouteSubmission) -> str:
     body = "".join(rows) or "<tr><td colspan='3'>No layer details.</td></tr>"
     return (
         '<section id="fh-verification-report" class="fh-report"><h2>Verification report</h2>'
-        f'<p>Overall: <strong>{html.escape(record.overall)}</strong> (stale={record.stale})</p>'
+        f'<p>Current submission verification: <strong>{html.escape(submission.verification_status)}</strong></p>'
+        f'<p>{html.escape(submission.verification_detail or "")}</p>'
+        f'<p>Latest recorded worker run (historical snapshot): <strong>{html.escape(record.overall)}</strong>; '
+        f'recorded at {html.escape(record.created_at.isoformat())}; stale at completion={record.stale}.</p>'
+        f'<p>Recorded source SHA-256: <code>{html.escape(record.source_sha256 or "not recorded")}</code>; '
+        f'context SHA-256: <code>{html.escape(record.context_sha256 or "not recorded")}</code>.</p>'
+        '<p>The layer results below belong to that recorded run, not necessarily the current submission.</p>'
         '<table><thead><tr><th>Layer</th><th>Status</th><th>Detail</th></tr></thead>'
         f"<tbody>{body}</tbody></table></section>"
     )
