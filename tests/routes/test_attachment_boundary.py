@@ -43,6 +43,7 @@ from fair_bioheaders_janeway.routes.services import (
     RouteServiceError,
     SubmissionInput,
     apply_route_disabled,
+    apply_source_change,
     create_submission,
     dispatch_verification,
 )
@@ -361,6 +362,232 @@ if HAS_DJANGO:
             self.assertEqual(sub.source_attachment_ref, self.ref)
             with source_snapshot(sub) as snapshot:
                 self.assertEqual(snapshot.read(), self.source.read_bytes())
+
+    @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
+    class AttachmentStoreHardeningTests(TestCase):
+        """Regressions for the findings of the independent review."""
+
+        def setUp(self):
+            import tempfile
+            import shutil
+
+            self.td = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: shutil.rmtree(self.td, ignore_errors=True))
+            self.source = self.td / "assembly.fasta"
+            make_valid_fhr_fasta(self.source)
+            self.store = get_attachment_store()
+
+        def test_manifest_name_is_refused_as_a_reference(self):
+            owner = self.store.new_owner()
+            self.store.register(
+                owner=owner,
+                reference="kept.fasta",
+                actor_id="u1",
+                upload_path=str(self.source),
+                filename=self.source.name,
+            )
+            for reference in ("manifest.json", "MANIFEST.JSON", "Manifest.Json", ".store"):
+                with self.assertRaises(AttachmentRefused):
+                    self.store.register(
+                        owner=owner,
+                        reference=reference,
+                        actor_id="u2",
+                        upload_path=str(self.source),
+                        filename=self.source.name,
+                    )
+            # The namespace keeps its own registrations and their identity.
+            kept = self.store.resolve(owner=owner, reference="kept.fasta")
+            self.assertEqual(kept.registered_by, "u1")
+            self.assertEqual(Path(kept.path).read_bytes(), self.source.read_bytes())
+
+        def test_case_colliding_reference_is_refused(self):
+            owner = self.store.new_owner()
+            first = self.store.register(
+                owner=owner,
+                reference="assembly.fasta",
+                actor_id="u1",
+                upload_path=str(self.source),
+                filename=self.source.name,
+            )
+            other = self.td / "other.fasta"
+            other.write_bytes(b">other\nTTTT\n")
+            with self.assertRaises(AttachmentRefused):
+                self.store.register(
+                    owner=owner,
+                    reference="Assembly.fasta",
+                    actor_id="u2",
+                    upload_path=str(other),
+                    filename=other.name,
+                )
+            # The first attachment still resolves to its own bytes.
+            resolved = self.store.resolve(owner=owner, reference="assembly.fasta")
+            self.assertEqual(resolved.sha256, first.sha256)
+            self.assertEqual(Path(resolved.path).read_bytes(), self.source.read_bytes())
+
+        def test_attachment_without_a_registering_account_is_refused(self):
+            owner = self.store.new_owner()
+            with self.assertRaises(AttachmentRefused):
+                self.store.register(
+                    owner=owner,
+                    reference="anonymous.fasta",
+                    actor_id="",
+                    upload_path=str(self.source),
+                    filename=self.source.name,
+                )
+
+        def test_unreadable_attachment_reports_no_server_path(self):
+            owner, ref, attachment = register_attachment(self.source, actor_id="u1")
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="unreadable",
+                    host_revision_id="rev-1",
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                ),
+            )
+            stored = Path(attachment.path)
+            os.chmod(stored, 0o000)
+            self.addCleanup(lambda: os.chmod(stored, 0o644))
+            sub = dispatch_verification(sub.pk, actor=actor())
+            root = str(self.store.root)
+            self.assertNotIn(root, sub.verification_detail)
+            self.assertNotIn(stored.name + "/", sub.verification_detail)
+            # No recorded result may carry the path either.
+            for record in sub.verification_records.all():
+                self.assertNotIn(root, str(record.result_json))
+                self.assertNotIn(root, str(record.errors))
+
+        def test_recorded_verification_result_carries_no_server_path(self):
+            owner, ref, _attachment = register_attachment(self.source, actor_id="u1")
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="recorded",
+                    host_revision_id="rev-1",
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                ),
+            )
+            sub = dispatch_verification(sub.pk, actor=actor())
+            self.assertEqual(sub.verification_status, STATUS_PASS)
+            record = sub.verification_records.first()
+            root = str(self.store.root)
+            self.assertNotIn(root, str(record.result_json))
+            self.assertIn("(host-owned attachment)", str(record.result_json))
+            # The identity of the verified revision is still recorded.
+            self.assertEqual(record.source_sha256, sub.source_sha256)
+
+        def test_namespace_is_immutable_and_media_type_follows_the_store(self):
+            owner, ref, _attachment = register_attachment(
+                self.source, actor_id="u1", media_type="text/plain"
+            )
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="namespace",
+                    host_revision_id="rev-1",
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                ),
+            )
+            self.assertEqual(sub.attachment_owner, owner)
+            replacement = self.td / "replacement.fasta"
+            make_valid_fhr_fasta(replacement, genome="Replacedus")
+            _owner2, ref2, _attachment2 = register_attachment(
+                replacement, owner=owner, actor_id="u1", media_type="application/x-fasta"
+            )
+            sub = apply_source_change(
+                sub.pk,
+                actor=actor(),
+                new_source_attachment_ref=ref2,
+                new_source_object_id="file",
+                new_source_revision_id="fr2",
+            )
+            # The namespace stays the submission's, and the media type follows
+            # the store rather than the caller.
+            self.assertEqual(sub.attachment_owner, owner)
+            self.assertEqual(sub.source_media_type, "application/x-fasta")
+
+    @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
+    class AttachmentPathDisclosureTests(TestCase):
+        """No server path may reach the page, an error message or the record."""
+
+        def setUp(self):
+            import tempfile
+            import shutil
+
+            self.td = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: shutil.rmtree(self.td, ignore_errors=True))
+            self.source = self.td / "assembly.fhr.fa"
+            make_valid_fhr_fasta(self.source)
+            self.owner, self.ref, self.attachment = register_attachment(
+                self.source, actor_id="u1"
+            )
+
+        def test_rendered_page_discloses_no_server_path(self):
+            from fair_bioheaders_janeway.routes.article import render_article_html
+
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="disclosure",
+                    host_revision_id="rev-1",
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    attachment_owner=self.owner,
+                    source_attachment_ref=self.ref,
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                ),
+            )
+            page = render_article_html(sub)
+            store_root = str(get_attachment_store().root)
+            self.assertNotIn(store_root, page)
+            self.assertNotIn(self.attachment.path, page)
+            self.assertNotIn(str(self.source), page)
+            self.assertNotIn("file://", page)
+
+        def test_refused_reference_message_discloses_no_path(self):
+            with self.assertRaises(RouteServiceError) as caught:
+                create_submission(
+                    actor(),
+                    SubmissionInput(
+                        route=ROUTE_FORM,
+                        surface="journal",
+                        host_object_id="disclosure",
+                        host_revision_id="rev-1",
+                        metadata_source=METADATA_EMBEDDED,
+                        connection_mode=CONNECTION_LOCAL,
+                        attachment_owner=self.owner,
+                        source_attachment_ref="../../etc/passwd",
+                        source_object_id="file",
+                        source_revision_id="fr1",
+                    ),
+                )
+            message = str(caught.exception)
+            self.assertNotIn(str(get_attachment_store().root), message)
+            self.assertNotIn(str(self.source), message)
 
     @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
     class AttachmentStoreContractTests(TestCase):

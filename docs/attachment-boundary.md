@@ -50,8 +50,16 @@ class AttachmentStore(abc.ABC):
 The bundled `LocalAttachmentStore` is a filesystem adapter for the local slice:
 it keeps attachments under `FHJ_ATTACHMENT_ROOT`, one directory per owner, and
 records the registration (filename, media type, registering account, digest,
-size) in a per-namespace manifest. A deployment plugs its own adapter in with
-`FHJ_ATTACHMENT_STORE` (a dotted path to a callable returning a store).
+size) in a per-namespace manifest. The manifest lives in its own `.store`
+sub-directory, and its name is refused as an attachment reference, so a
+reference can never reach it (including through a case variant on a
+case-insensitive filesystem). Two references that differ only in case are
+refused as well, because they would share one file there. A deployment plugs
+its own adapter in with `FHJ_ATTACHMENT_STORE` (a dotted path to a callable
+returning a store).
+
+The registering account is required: an attachment without one could not be
+authorized later, so the store refuses to record it.
 
 | Setting | Meaning |
 | --- | --- |
@@ -70,6 +78,11 @@ size) in a per-namespace manifest. A deployment plugs its own adapter in with
 | Unauthorized attachment access | The account that ingested an attachment may attach it; any other account needs the verification-management permission, which the host maps to its editorial roles. | `test_attachment_of_another_account_is_refused`, `test_manager_may_attach_another_accounts_attachment` |
 | A replaced attachment keeping stale verification or approval | The submission stays bound to the bytes it captured. Replacing the stored bytes makes the store refuse the captured identity, the dispatch record `stale`, the approval `fail` and the badge invalidated. | `test_replaced_attachment_is_stale_and_blocks_approval`, `test_replaced_attachment_is_refused_by_the_store` |
 | Missing files and storage failures reported accurately | A missing attachment, a refused reference, an unavailable store and an unreadable file are distinct, recorded states with plain messages; no path is disclosed and no traceback reaches the client. | `test_missing_attachment_is_reported_accurately`, `test_unavailable_store_is_reported_accurately` |
+| The manifest being reachable as an attachment | The manifest lives in its own `.store` sub-directory and its name (case-insensitively) is refused as a reference. | `test_manifest_name_is_refused_as_a_reference` |
+| A case-colliding reference serving another attachment's bytes | Two references that differ only in case are refused at registration. | `test_case_colliding_reference_is_refused` |
+| An attachment without a registering account | The store refuses to record one, and the authorization fails closed without a registering account or an actor identity. | `test_attachment_without_a_registering_account_is_refused` |
+| A server path reaching a record, a message or a page | The paths are removed from the recorded worker result and from every message bound to a record; the page never renders one. | `test_recorded_verification_result_carries_no_server_path`, `test_unreadable_attachment_reports_no_server_path`, `test_rendered_page_discloses_no_server_path`, `test_refused_reference_message_discloses_no_path` |
+| A replacement moving the submission out of its namespace | The submission's namespace is immutable; a replacement belongs to the namespace the submission already owns, so its other attachments stay resolvable. | `test_namespace_is_immutable_and_media_type_follows_the_store` |
 | Disabling a route preserving existing attachments | Disabling a route marks the submission, it does not delete the submission or its attachment, and the attachment still resolves. | `test_route_disabled_preserves_existing_attachments` |
 
 The bytes themselves are preserved: the store copies the host's bytes into the

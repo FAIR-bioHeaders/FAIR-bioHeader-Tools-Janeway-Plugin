@@ -36,7 +36,12 @@ from django.utils.module_loading import import_string
 # character set. Separators, traversal segments and absolute paths cannot
 # satisfy it, so a reference is never usable as a path.
 _COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+# The manifest lives in its own sub-directory, so an attachment reference can
+# never name it. The name is refused as well, because a case-insensitive
+# filesystem would let "MANIFEST.JSON" reach the same file.
+MANIFEST_DIRECTORY = ".store"
 MANIFEST_NAME = "manifest.json"
+RESERVED_REFERENCES = {MANIFEST_NAME.casefold(), MANIFEST_DIRECTORY.casefold()}
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 
 
@@ -92,6 +97,8 @@ def safe_component(value: str, label: str) -> str:
         raise AttachmentRefused(f"the {label} reference is not an acceptable storage reference")
     if value in {".", ".."} or value.startswith("."):
         raise AttachmentRefused(f"the {label} reference is not an acceptable storage reference")
+    if value.casefold() in RESERVED_REFERENCES:
+        raise AttachmentRefused(f"the {label} reference is reserved by the store")
     return value
 
 
@@ -166,8 +173,11 @@ class LocalAttachmentStore(AttachmentStore):
             raise AttachmentRefused("the attachment namespace resolves outside the store root")
         return real
 
+    def _manifest_directory(self, directory: Path) -> Path:
+        return directory / MANIFEST_DIRECTORY
+
     def _manifest_path(self, directory: Path) -> Path:
-        return directory / MANIFEST_NAME
+        return self._manifest_directory(directory) / MANIFEST_NAME
 
     def _read_manifest(self, directory: Path) -> dict:
         path = self._manifest_path(directory)
@@ -184,8 +194,12 @@ class LocalAttachmentStore(AttachmentStore):
         return data
 
     def _write_manifest(self, directory: Path, manifest: dict) -> None:
+        store_dir = self._manifest_directory(directory)
+        if store_dir.is_symlink():
+            raise AttachmentRefused("the attachment manifest directory is a symbolic link")
+        store_dir.mkdir(mode=0o700, exist_ok=True)
         path = self._manifest_path(directory)
-        tmp = directory / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.part"
+        tmp = store_dir / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.part"
         try:
             tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
             os.replace(tmp, path)
@@ -221,6 +235,10 @@ class LocalAttachmentStore(AttachmentStore):
     ) -> Attachment:
         owner = safe_component(owner, "owner")
         reference = safe_component(reference, "attachment")
+        if not isinstance(actor_id, str) or not actor_id:
+            # The registering account is part of the binding: an attachment
+            # without one could not be authorized later.
+            raise AttachmentRefused("the attachment must record the account that ingested it")
         upload = Path(upload_path)
         if not upload.is_file():
             raise AttachmentNotFound("the uploaded file is missing")
@@ -233,6 +251,17 @@ class LocalAttachmentStore(AttachmentStore):
         real_dir = Path(os.path.realpath(directory))
         if not _is_within(real_dir, self.root):
             raise AttachmentRefused("the attachment namespace resolves outside the store root")
+
+        # The namespace manifest is read before anything is written: two
+        # references that differ only in case would share one file on a
+        # case-insensitive filesystem, so the second one is refused.
+        manifest = self._read_manifest(real_dir)
+        folded = reference.casefold()
+        for existing in manifest:
+            if existing.casefold() == folded and existing != reference:
+                raise AttachmentRefused(
+                    "the attachment reference differs only in case from a stored attachment"
+                )
 
         digest = hashlib.sha256()
         size = 0
@@ -262,7 +291,6 @@ class LocalAttachmentStore(AttachmentStore):
             "sha256": digest.hexdigest(),
             "size_bytes": size,
         }
-        manifest = self._read_manifest(real_dir)
         manifest[reference] = record
         self._write_manifest(real_dir, manifest)
         return Attachment(

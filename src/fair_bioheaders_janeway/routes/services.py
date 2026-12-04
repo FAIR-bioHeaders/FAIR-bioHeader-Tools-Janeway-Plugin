@@ -9,6 +9,7 @@ verification remains in Tools-Python/Rust through the existing worker.
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -151,16 +152,58 @@ def _normalize_source_fields(data: SubmissionInput) -> dict[str, Any]:
     return fields
 
 
+# A server filesystem path must never reach a record, a message or a page.
+REDACTED_PATH = "(host-owned attachment)"
+
+
+def _redact_store_paths(text: str) -> str:
+    """Remove any path under the host attachment root from a message."""
+    if not text:
+        return text
+    try:
+        root = str(get_attachment_store().root)
+    except Exception:
+        return text
+    if not root:
+        return text
+    return re.sub(re.escape(root) + r"[^\s'\"]*", REDACTED_PATH, text)
+
+
+def _redacted_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Remove the server paths from a recorded worker result.
+
+    The worker contract carries the path it read; the record keeps the
+    identity, not the location.
+    """
+
+    def scrub(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {
+                key: (REDACTED_PATH if key == "path" and isinstance(value, str) else scrub(value))
+                for key, value in node.items()
+            }
+        if isinstance(node, list):
+            return [scrub(value) for value in node]
+        return node
+
+    return scrub(result)
+
+
 def _authorize_attachment(actor: Actor, attachment: Attachment, label: str) -> None:
     """Bind a host attachment to the acting account.
 
     The account that ingested the attachment may use it; anyone else needs the
     verification-management permission, which the host maps to its editorial
-    roles.
+    roles. The binding fails closed: an attachment without a registering
+    account, or an actor without an identity, is refused unless the actor
+    manages verification.
     """
-    if attachment.registered_by and attachment.registered_by != actor.user_id:
-        if not actor.has_perm(PERM_MANAGE_VERIFICATION):
-            raise RoutePermissionDenied(f"{label} attachment access")
+    if actor.has_perm(PERM_MANAGE_VERIFICATION):
+        return
+    if not attachment.registered_by:
+        raise RoutePermissionDenied(f"{label} attachment access")
+    if not actor.user_id or attachment.registered_by != actor.user_id:
+        raise RoutePermissionDenied(f"{label} attachment access")
 
 
 def _resolve_attachment_for_actor(
@@ -380,20 +423,21 @@ def apply_source_change(
     *,
     actor: Actor,
     new_source_attachment_ref: str | None,
-    new_attachment_owner: str | None = None,
     new_source_object_id: str | None = None,
     new_source_revision_id: str | None = None,
     reason: str = "source changed",
 ) -> RouteSubmission:
     """Apply a source change and invalidate affected evidence.
 
-    The replacement is a host attachment reference, never a filesystem path.
-    Disconnection/failure must not bypass required failing checks.
+    The replacement is a host attachment reference, never a filesystem path. The
+    submission's attachment namespace is immutable: a replacement belongs to the
+    namespace the submission already owns, so the other attachments of that
+    submission stay resolvable.
     """
     require_perm(actor, PERM_MANAGE_VERIFICATION)
     sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
     reference = new_source_attachment_ref or ""
-    owner = new_attachment_owner or sub.attachment_owner
+    owner = sub.attachment_owner
     attachment: Attachment | None = None
     if reference:
         attachment = _resolve_attachment_for_actor(
@@ -421,8 +465,7 @@ def apply_source_change(
     sub.source_sha256 = new_identity[2]
     sub.source_size_bytes = new_identity[3]
     sub.source_attachment_ref = new_identity[4]
-    if owner != sub.attachment_owner:
-        sub.attachment_owner = owner
+    sub.source_media_type = attachment.media_type if attachment else ""
     _apply_invalidation(sub, reason=reason)
 
     # Disconnecting a file must not bypass required failing check.
@@ -443,7 +486,6 @@ def apply_context_change(
     *,
     actor: Actor,
     new_context_attachment_ref: str | None,
-    new_attachment_owner: str | None = None,
     new_context_object_id: str | None = None,
     new_context_revision_id: str | None = None,
     reason: str = "context/header changed",
@@ -451,7 +493,7 @@ def apply_context_change(
     require_perm(actor, PERM_MANAGE_VERIFICATION)
     sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
     reference = new_context_attachment_ref or ""
-    owner = new_attachment_owner or sub.attachment_owner
+    owner = sub.attachment_owner
     attachment: Attachment | None = None
     if reference:
         attachment = _resolve_attachment_for_actor(
@@ -480,8 +522,6 @@ def apply_context_change(
         sub.context_size_bytes,
         sub.context_attachment_ref,
     ) = new
-    if owner != sub.attachment_owner:
-        sub.attachment_owner = owner
     _apply_invalidation(sub, reason=reason)
     return sub
 
@@ -510,7 +550,6 @@ def apply_detached_metadata_change(
     *,
     actor: Actor,
     new_metadata_attachment_ref: str | None,
-    new_attachment_owner: str | None = None,
     new_metadata_object_id: str | None = None,
     new_metadata_revision_id: str | None = None,
     reason: str = "detached metadata document changed",
@@ -524,7 +563,7 @@ def apply_detached_metadata_change(
     require_perm(actor, PERM_MANAGE_VERIFICATION)
     sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
     reference = new_metadata_attachment_ref or ""
-    owner = new_attachment_owner or sub.attachment_owner
+    owner = sub.attachment_owner
     attachment: Attachment | None = None
     if reference:
         attachment = _resolve_attachment_for_actor(
@@ -552,8 +591,7 @@ def apply_detached_metadata_change(
     sub.metadata_sha256 = new_identity[2]
     sub.metadata_size_bytes = new_identity[3]
     sub.metadata_attachment_ref = new_identity[4]
-    if owner != sub.attachment_owner:
-        sub.attachment_owner = owner
+    sub.metadata_media_type = attachment.media_type if attachment else ""
     _apply_invalidation(sub, reason=reason)
     return sub
 
@@ -632,7 +670,7 @@ def _dispatch_detached_verification(submission: RouteSubmission) -> RouteSubmiss
             kind = records.metadata_kind(document_attachment.filename)
             values = records.record_values(records.read_record_stream(document, kind))
     except (SourceUnavailable, AttachmentError, records.RecordError) as exc:
-        metadata_detail = str(exc)
+        metadata_detail = _redact_store_paths(str(exc))
     except Exception as exc:
         metadata_detail = f"metadata document read failed: {type(exc).__name__}: {exc}"
     else:
@@ -661,7 +699,7 @@ def _dispatch_detached_verification(submission: RouteSubmission) -> RouteSubmiss
                     data, values, records.kind_for_filename(source_attachment.filename)
                 )
         except (SourceUnavailable, AttachmentError, records.RecordError) as exc:
-            integrity_detail = str(exc)
+            integrity_detail = _redact_store_paths(str(exc))
         else:
             if not declared:
                 integrity_detail = "the metadata document declares no file-bound checksum"
@@ -836,7 +874,9 @@ def dispatch_verification(
     except Exception as exc:
         sub.attached_file_failure = True
         sub.verification_status = STATUS_ERROR
-        sub.verification_detail = f"source read failed before dispatch: {type(exc).__name__}: {exc}"
+        sub.verification_detail = _redact_store_paths(
+            f"source read failed before dispatch: {type(exc).__name__}: {exc}"
+        )
         sub.approval_status = STATUS_FAIL
         sub.approval_detail = "blocked: source unreadable before dispatch"
         sub.optional_verified_badge_status = STATUS_INVALIDATED
@@ -893,7 +933,9 @@ def dispatch_verification(
         except Exception as exc:
             sub.attached_file_failure = True
             sub.verification_status = STATUS_ERROR
-            sub.verification_detail = f"context read failed before dispatch: {type(exc).__name__}: {exc}"
+            sub.verification_detail = _redact_store_paths(
+                f"context read failed before dispatch: {type(exc).__name__}: {exc}"
+            )
             sub.approval_status = STATUS_FAIL
             sub.approval_detail = "blocked: context unreadable before dispatch"
             sub.optional_verified_badge_status = STATUS_INVALIDATED
@@ -934,7 +976,9 @@ def dispatch_verification(
     except Exception as exc:
         sub.attached_file_failure = True
         sub.verification_status = STATUS_ERROR
-        sub.verification_detail = f"request build failed: {type(exc).__name__}: {exc}"
+        sub.verification_detail = _redact_store_paths(
+            f"request build failed: {type(exc).__name__}: {exc}"
+        )
         sub.approval_status = STATUS_FAIL
         sub.approval_detail = "blocked: verification request build failed"
         sub.optional_verified_badge_status = STATUS_INVALIDATED
@@ -958,7 +1002,7 @@ def dispatch_verification(
             status = STATUS_ERROR
         sub.attached_file_failure = True
         sub.verification_status = status
-        sub.verification_detail = f"worker rejected: {kind}: {exc}"
+        sub.verification_detail = _redact_store_paths(f"worker rejected: {kind}: {exc}")
         sub.approval_status = STATUS_FAIL
         sub.approval_detail = "blocked: worker result not acceptable"
         sub.optional_verified_badge_status = STATUS_INVALIDATED
@@ -974,8 +1018,12 @@ def dispatch_verification(
             context_size_bytes=req.context.size_bytes if req.context else None,
             overall=status,
             stale=(kind == "stale"),
-            result_json={"error": str(exc), "kind": kind, "detail": detail},
-            errors=[str(exc)],
+            result_json={
+                "error": _redact_store_paths(str(exc)),
+                "kind": kind,
+                "detail": _redact_store_paths(str(detail)),
+            },
+            errors=[_redact_store_paths(str(exc))],
         )
         sub.save()
         return sub
@@ -992,7 +1040,7 @@ def dispatch_verification(
         context_size_bytes=result.context_observed.size_bytes if result.context_observed else sub.context_size_bytes,
         overall=result.overall,
         stale=result.stale,
-        result_json=result.to_dict(),
+        result_json=_redacted_result(result.to_dict()),
         errors=list(result.errors),
     )
 
