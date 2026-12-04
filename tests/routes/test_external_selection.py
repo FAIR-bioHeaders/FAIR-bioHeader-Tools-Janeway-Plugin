@@ -27,8 +27,10 @@ except Exception:  # pragma: no cover - contract-test env has no Django
 from fair_bioheaders_janeway.routes import external
 from fair_bioheaders_janeway.routes.enums import (
     CONNECTION_EXTERNAL,
+    CONNECTION_LOCAL,
     METADATA_GENERATED,
     METADATA_SUPPLIED,
+    ROUTE_FORM,
     ROUTE_HYBRID,
     ROUTE_REFERENCE,
     STATUS_ERROR,
@@ -51,8 +53,10 @@ from fair_bioheaders_janeway.routes.permissions import (
 )
 from fair_bioheaders_janeway.routes.services import (
     SubmissionInput,
+    RouteServiceError,
     apply_host_revision_change,
     apply_route_disabled,
+    apply_source_change,
     create_submission,
     dispatch_verification,
     publication_blockers,
@@ -122,12 +126,13 @@ if HAS_DJANGO:
             self.content_b = b">chr2\nTTTTAAAA\n"
 
         def _routes_on(self, **extra):
-            return override_settings(
+            base = dict(
                 FHJ_ENABLE_REFERENCE_ROUTE=True,
                 FHJ_ENABLE_HYBRID_ROUTE=True,
                 FHJ_EXTERNAL_CAPTURE_DIR=str(self.capture),
-                **extra,
             )
+            base.update(extra)
+            return override_settings(**base)
 
         def _single_file_fixture(self, identifier=DOI_URL, content=None):
             content = content if content is not None else self.content_a
@@ -379,9 +384,80 @@ if HAS_DJANGO:
             self.assertTrue(sub.attached_file_failure)
             self.assertIn("external_selection_error:#16", publication_blockers(sub))
 
+        def test_capture_paths_are_exclusive_and_prior_capture_preserved(self):
+            # Names that sanitize identically must NOT share a capture path.
+            content_plus = b">a\nACGT\n"
+            content_under = b">b\nTTTT\n"
+            records = {
+                DOI_URL: {
+                    "provider": "local-fixture",
+                    "record_id": "rec-collide",
+                    "version": "1",
+                    "files": [file_entry("a+b.fa", content_plus), file_entry("a_b.fa", content_under)],
+                }
+            }
+            root = build_fixture_root(self.tmp, records, {
+                ("rec-collide", "1", "a+b.fa"): content_plus,
+                ("rec-collide", "1", "a_b.fa"): content_under,
+            })
+            with self._routes_on():
+                sub1 = make_external_submission()
+                sub1 = select_external_file(sub1.pk, actor=actor_all(), fixture_root=str(root), selected_file="a+b.fa")
+                sub2 = make_external_submission()
+                sub2 = select_external_file(sub2.pk, actor=actor_all(), fixture_root=str(root), selected_file="a_b.fa")
+            self.assertNotEqual(sub1.source_path, sub2.source_path)
+            self.assertEqual(Path(sub1.source_path).read_bytes(), content_plus)
+            self.assertEqual(Path(sub2.source_path).read_bytes(), content_under)
+            # failed capture cleanup must not delete the earlier capture
+            (root / "files" / "rec-collide" / "1" / "a_b.fa").unlink()
+            with self._routes_on():
+                sub2 = select_external_file(sub2.pk, actor=actor_all(), fixture_root=str(root), selected_file="a_b.fa")
+            self.assertEqual(sub2.external_selection_status, "error")
+            self.assertEqual(Path(sub1.source_path).read_bytes(), content_plus)
+
+        def test_capture_dir_unusable_records_failure(self):
+            root = self._single_file_fixture()
+            blocker = self.tmp / "not-a-dir"
+            blocker.write_text("file, not directory", encoding="utf-8")
+            with self._routes_on(FHJ_EXTERNAL_CAPTURE_DIR=str(blocker)):
+                sub = make_external_submission()
+                sub = select_external_file(sub.pk, actor=actor_all(), fixture_root=str(root))
+            self.assertEqual(sub.external_selection_status, "error")
+            self.assertIn("capture_unavailable", sub.external_selection_detail)
+            self.assertTrue(sub.attached_file_failure)
+            self.assertEqual(sub.approval_status, STATUS_FAIL)
+
+        def test_apply_source_change_rejected_for_external_capture(self):
+            root = self._single_file_fixture()
+            with self._routes_on():
+                sub = make_external_submission()
+                sub = select_external_file(sub.pk, actor=actor_all(), fixture_root=str(root))
+                with self.assertRaises(RouteServiceError):
+                    apply_source_change(
+                        sub.pk, actor=actor_all(),
+                        new_source_path=str(self.tmp / "other.fa"),
+                        new_source_object_id="other", new_source_revision_id="other-rev",
+                    )
+                refreshed = RouteSubmission.objects.get(pk=sub.pk)
+                self.assertEqual(refreshed.external_selection_status, "selected")
+                self.assertEqual(refreshed.external_byte_verification_status, STATUS_PASS)
+
+        def test_dispatch_rejects_desynchronized_capture_identity(self):
+            root = self._single_file_fixture()
+            with self._routes_on():
+                sub = make_external_submission()
+                sub = select_external_file(sub.pk, actor=actor_all(), fixture_root=str(root))
+                # Simulate a replaced capture identity (defense in depth even if
+                # the service guard is bypassed by direct model manipulation).
+                sub.source_sha256 = "f" * 64
+                sub.save()
+                sub = dispatch_verification(sub.pk, actor=actor_all())
+            self.assertEqual(sub.verification_status, STATUS_STALE)
+            self.assertIn("does not match the recorded external selection", sub.verification_detail)
+            self.assertTrue(sub.attached_file_failure)
+            self.assertEqual(sub.optional_verified_badge_status, STATUS_INVALIDATED)
+
         def test_selection_rejected_for_non_external_connection(self):
-            from fair_bioheaders_janeway.routes.enums import CONNECTION_LOCAL, ROUTE_FORM
-            from fair_bioheaders_janeway.routes.services import RouteServiceError
             local = self.tmp / "local.fa"
             local.write_bytes(self.content_a)
             sha, size = _sha256(local)

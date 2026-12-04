@@ -39,12 +39,21 @@ Q3b compatibility claim.
   plugin-owned capture directory with a size bound and path confinement) →
   `external_byte_verification_status` (observed digest/size compared with the
   repository-recorded identity). Byte-verified is **not** FH-verified.
+  Each capture allocates an **exclusive private file** (`mkstemp`, original
+  extension preserved for shared format classification): distinct selections
+  never share or overwrite a capture path, failure cleanup removes only the
+  newly allocated file, and destination-setup failures are recorded as
+  `capture_unavailable` fail-closed.
 - **Shared FH semantics.** `dispatch_verification` for a selected,
   byte-verified external capture falls through to the **existing**
   revision-bound worker path (installed Tools-Python / optional Rust engine)
   using the captured identity in `source_*`; no plugin-local FH parser,
-  checksum or schema logic is added. The pre-dispatch stale guard re-reads the
-  captured bytes; changed bytes yield `stale`, fail-closed.
+  checksum or schema logic is added. Before dispatch, the capture identity
+  (object/revision/digest/size) must still match the recorded external
+  selection exactly; any desynchronization is rejected fail-closed (`stale`).
+  `apply_source_change` is rejected for external submissions (capture identity
+  is managed by `select_external_file`). The pre-dispatch stale guard re-reads
+  the captured bytes; changed bytes yield `stale`, fail-closed.
 - **Revision behavior.** `apply_host_revision_change` preserves the selection
   identity across a submission revision while invalidating prior
   approval/verification/badge/table/download evidence (verification is
@@ -83,9 +92,13 @@ selected file; version ambiguity, accession-version pinning and explicit
 version selection; version-change invalidation; archive-member unsupported
 result; byte-identity mismatch (downloaded but not byte-verified, fail-closed);
 unsupported provider/identifier; capture limit, fixture path confinement
-(escaping relative and absolute names) and absent fixture bytes; capture
+(escaping relative and absolute names) and absent fixture bytes; exclusive
+capture paths (sanitization-colliding names) with prior-capture preservation;
+unusable capture directory recorded fail-closed; capture
 failure after a successful selection clearing stale identity; non-external
-connection rejection; host-revision preservation with invalidation;
+connection rejection; `apply_source_change` rejection for external captures;
+dispatch rejection of desynchronized capture identity; host-revision
+preservation with invalidation;
 route-disable gating with record preservation; external detached-metadata
 honest unsupported dispatch; dispatch gating on selection/byte-verification;
 installed-worker verification of captured FH-bearing bytes plus the stale
@@ -95,7 +108,7 @@ Local run identity (supplementary; CI is authoritative): Python 3.15.2,
 Django 5.2.20, pytest 9.2.0, `fair-bioheaders` installed from Tools-Python
 commit `4b877f29222881862e7c653d8c80cb24c430cf3a` (pinned); Rust engine wheel
 not installed in the local venv (worker provenance reports the observed
-backend). Full suite: **90 passed** (including 17 selection tests).
+backend). Full suite: **94 passed** (including 21 selection tests).
 
 ## Remaining #16 work packages
 

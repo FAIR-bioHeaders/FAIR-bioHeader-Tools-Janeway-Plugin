@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -269,16 +270,27 @@ def capture_fixture_bytes(
     deterministic local fixture, NOT from a live provider. The observed
     identity is reported separately from the repository-recorded identity so
     "byte-verified" remains a distinct comparison.
+
+    Each capture allocates an EXCLUSIVE private file (mkstemp): distinct
+    selections can never share or overwrite a capture path, and failure
+    cleanup removes only the newly allocated file, never an earlier capture.
+    Destination-setup failures are translated to ExternalSelectionError so the
+    service records them fail-closed.
     """
     source = fixture_file_path(root, selected)
     dest_dir = Path(capture_dir).resolve()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{selected.record_id}_{selected.version}_{selected.file_name}")
-    dest = dest_dir / safe_name
+    dest_path: Path | None = None
     digest = hashlib.sha256()
     size = 0
     try:
-        with open(source, "rb") as src, open(dest, "wb") as out:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        prefix = re.sub(r"[^A-Za-z0-9._-]", "_", f"{selected.record_id}_{selected.version}_{selected.file_name}")[:80]
+        # Preserve the original extension(s) so shared format classification of
+        # the captured bytes keeps working; mkstemp guarantees an exclusive path.
+        suffix = "".join(Path(selected.file_name).suffixes) or ".capture"
+        fd, dest_name = tempfile.mkstemp(prefix=f"{prefix}_", suffix=suffix, dir=str(dest_dir))
+        dest_path = Path(dest_name)
+        with open(source, "rb") as src, os.fdopen(fd, "wb") as out:
             for chunk in iter(lambda: src.read(1024 * 1024), b""):
                 size += len(chunk)
                 if size > limit_bytes:
@@ -288,12 +300,14 @@ def capture_fixture_bytes(
                 digest.update(chunk)
                 out.write(chunk)
     except ExternalSelectionError:
-        dest.unlink(missing_ok=True)
+        if dest_path is not None:
+            dest_path.unlink(missing_ok=True)
         raise
     except OSError as exc:
-        dest.unlink(missing_ok=True)
+        if dest_path is not None:
+            dest_path.unlink(missing_ok=True)
         raise ExternalSelectionError(KIND_CAPTURE_UNAVAILABLE, f"fixture capture failed: {exc}") from exc
-    return str(dest), digest.hexdigest(), size
+    return str(dest_path), digest.hexdigest(), size
 
 
 def byte_identity_matches(selected: SelectedExternal, observed_sha256: str, observed_size: int) -> bool:

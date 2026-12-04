@@ -306,6 +306,13 @@ def apply_source_change(
     """
     require_perm(actor, PERM_MANAGE_VERIFICATION)
     sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
+    if sub.connection_mode == CONNECTION_EXTERNAL:
+        # The source_* fields of an external submission hold the captured
+        # external identity managed by select_external_file. Replacing them
+        # here would desynchronize the capture from the recorded selection.
+        raise RouteServiceError(
+            "external capture identity is managed by select_external_file; re-select instead of applying a local source change"
+        )
     old_identity = (sub.source_object_id, sub.source_revision_id, sub.source_sha256, sub.source_size_bytes, sub.source_path)
     new_identity = (
         new_source_object_id or "",
@@ -913,6 +920,32 @@ def dispatch_verification(
             sub.approval_detail = "blocked: external detached-metadata correspondence not implemented"
             sub.optional_verified_badge_status = STATUS_INVALIDATED
             _set_dependency_placeholders(sub, reason="external detached correspondence unsupported")
+            sub.save()
+            return sub
+        # Defense in depth: the capture identity in source_* must still match
+        # the recorded external selection exactly. Any replacement/desync is
+        # rejected fail-closed before the worker can verify different bytes
+        # under the original selection.
+        expected_object = f"{sub.external_record_id}/{sub.external_file_name}"
+        expected_revision = f"{sub.external_record_id}:{sub.external_record_version}"
+        identity_consistent = (
+            sub.source_object_id == expected_object
+            and sub.source_revision_id == expected_revision
+            and sub.source_sha256 == sub.external_observed_sha256
+            and sub.source_size_bytes == sub.external_observed_size_bytes
+            and sub.external_observed_sha256 == sub.external_file_sha256
+            and sub.external_observed_size_bytes == sub.external_file_size_bytes
+        )
+        if not identity_consistent:
+            sub.attached_file_failure = True
+            sub.verification_status = STATUS_STALE
+            sub.verification_detail = (
+                "capture identity does not match the recorded external selection; dispatch rejected"
+            )
+            sub.approval_status = STATUS_FAIL
+            sub.approval_detail = "blocked: external capture identity desynchronized"
+            sub.optional_verified_badge_status = STATUS_INVALIDATED
+            _set_dependency_placeholders(sub, reason="external capture identity desynchronized")
             sub.save()
             return sub
         # Byte-verified capture: fall through to the SAME revision-bound worker
