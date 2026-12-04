@@ -9,7 +9,6 @@ verification remains in Tools-Python/Rust through the existing worker.
 from __future__ import annotations
 
 import hashlib
-import os
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -41,10 +40,50 @@ from .enums import (
     STATUS_UNSUPPORTED,
 )
 from .models import FHVerificationRecord, RouteSubmission
-from .permissions import Actor, require_perm, require_route_submit_permission, PERM_MANAGE_VERIFICATION
+from .permissions import (
+    Actor,
+    PERM_MANAGE_VERIFICATION,
+    RoutePermissionDenied,
+    require_perm,
+    require_route_submit_permission,
+)
 from .settings import get_route_capabilities, require_route_enabled
-from .source import SourceUnavailable, metadata_snapshot, source_snapshot
+from .source import (
+    SourceUnavailable,
+    metadata_snapshot,
+    resolve_context_attachment,
+    resolve_metadata_attachment,
+    resolve_source_attachment,
+    source_snapshot,
+)
+from .storage import (
+    Attachment,
+    AttachmentError,
+    AttachmentIntegrityError,
+    AttachmentNotFound,
+    AttachmentRefused,
+    AttachmentStoreUnavailable,
+    get_attachment_store,
+)
 from . import records
+
+
+def resolve_attachment(
+    *,
+    owner: str,
+    reference: str,
+    expected_sha256: str | None = None,
+    expected_size_bytes: int | None = None,
+) -> Attachment:
+    """Resolve a host attachment reference to its stored bytes, server-side."""
+    store = get_attachment_store()
+    return store.resolve(
+        owner=owner,
+        reference=reference,
+        expected_sha256=expected_sha256,
+        expected_size_bytes=expected_size_bytes,
+    )
+
 
 # Contract version of the detached metadata-document check. It is a plugin-local
 # check, not the bounded worker contract: the connected data file of a detached
@@ -65,30 +104,25 @@ class SubmissionInput:
     host_revision_id: str
     metadata_source: str
     connection_mode: str
-    # local/attached file identity (required for local connected file verification)
-    source_path: str | None = None
+    # Host-owned attachment namespace and references. A submission value never
+    # names a filesystem path: the store resolves these server-side
+    # (routes/storage.py).
+    attachment_owner: str | None = None
+    source_attachment_ref: str | None = None
     source_object_id: str | None = None
     source_revision_id: str | None = None
-    source_sha256: str | None = None
-    source_size_bytes: int | None = None
-    source_media_type: str | None = None
-    context_path: str | None = None
+    context_attachment_ref: str | None = None
     context_object_id: str | None = None
     context_revision_id: str | None = None
-    context_sha256: str | None = None
-    context_size_bytes: int | None = None
     # external reference (#16 pending)
     external_reference: str | None = None
     external_selected_file_id: str | None = None
     generated_metadata: dict[str, Any] | None = None
     # detached metadata document (a supplied FH* record submitted separately
     # from the data file it describes)
-    metadata_path: str | None = None
+    metadata_attachment_ref: str | None = None
     metadata_object_id: str | None = None
     metadata_revision_id: str | None = None
-    metadata_sha256: str | None = None
-    metadata_size_bytes: int | None = None
-    metadata_media_type: str | None = None
 
 
 def _sha256_file(path: str) -> tuple[str, int]:
@@ -103,25 +137,46 @@ def _sha256_file(path: str) -> tuple[str, int]:
 
 def _normalize_source_fields(data: SubmissionInput) -> dict[str, Any]:
     fields: dict[str, Any] = {
+        "attachment_owner": data.attachment_owner or "",
         "source_object_id": data.source_object_id or "",
         "source_revision_id": data.source_revision_id or "",
-        "source_sha256": (data.source_sha256 or "").lower(),
-        "source_size_bytes": data.source_size_bytes,
-        "source_path": data.source_path or "",
-        "source_media_type": data.source_media_type or "",
+        "source_attachment_ref": data.source_attachment_ref or "",
         "context_object_id": data.context_object_id or "",
         "context_revision_id": data.context_revision_id or "",
-        "context_sha256": (data.context_sha256 or "").lower(),
-        "context_size_bytes": data.context_size_bytes,
-        "context_path": data.context_path or "",
+        "context_attachment_ref": data.context_attachment_ref or "",
         "metadata_object_id": data.metadata_object_id or "",
         "metadata_revision_id": data.metadata_revision_id or "",
-        "metadata_sha256": (data.metadata_sha256 or "").lower(),
-        "metadata_size_bytes": data.metadata_size_bytes,
-        "metadata_path": data.metadata_path or "",
-        "metadata_media_type": data.metadata_media_type or "",
+        "metadata_attachment_ref": data.metadata_attachment_ref or "",
     }
     return fields
+
+
+def _authorize_attachment(actor: Actor, attachment: Attachment, label: str) -> None:
+    """Bind a host attachment to the acting account.
+
+    The account that ingested the attachment may use it; anyone else needs the
+    verification-management permission, which the host maps to its editorial
+    roles.
+    """
+    if attachment.registered_by and attachment.registered_by != actor.user_id:
+        if not actor.has_perm(PERM_MANAGE_VERIFICATION):
+            raise RoutePermissionDenied(f"{label} attachment access")
+
+
+def _resolve_attachment_for_actor(
+    actor: Actor,
+    *,
+    owner: str,
+    reference: str,
+    label: str,
+) -> Attachment:
+    """Resolve a host attachment reference server-side, for this actor."""
+    try:
+        attachment = resolve_attachment(owner=owner, reference=reference)
+    except AttachmentError as exc:
+        raise RouteServiceError(f"{label} attachment could not be resolved: {exc}") from exc
+    _authorize_attachment(actor, attachment, label)
+    return attachment
 
 
 def _validate_input(data: SubmissionInput) -> None:
@@ -147,11 +202,13 @@ def _validate_input(data: SubmissionInput) -> None:
             raise RouteServiceError("hybrid route requires external connection")
 
     if data.connection_mode == CONNECTION_NONE:
-        if data.source_path or data.external_reference:
+        if data.source_attachment_ref or data.external_reference:
             raise RouteServiceError("metadata-only submission cannot include connected source")
     if data.connection_mode == CONNECTION_LOCAL:
-        if not data.source_path:
-            raise RouteServiceError("local connected file requires source_path")
+        if not data.source_attachment_ref:
+            raise RouteServiceError("local connected file requires a host attachment reference")
+        if not data.attachment_owner:
+            raise RouteServiceError("local connected file requires a host attachment namespace")
         if not data.source_object_id or not data.source_revision_id:
             raise RouteServiceError("local connected file requires source object/revision identity")
     if data.connection_mode == CONNECTION_EXTERNAL:
@@ -162,15 +219,21 @@ def _validate_input(data: SubmissionInput) -> None:
     # A detached metadata document is only meaningful for a supplied record that
     # is submitted next to a connected data file. It must carry its own
     # revision identity, so a changed document invalidates the evidence.
-    if data.metadata_path:
+    if data.metadata_attachment_ref:
         if data.metadata_source != METADATA_SUPPLIED:
             raise RouteServiceError("a detached metadata document requires supplied metadata")
         if not data.metadata_object_id or not data.metadata_revision_id:
             raise RouteServiceError("a detached metadata document requires object/revision identity")
         if data.connection_mode == CONNECTION_NONE:
             raise RouteServiceError("a detached metadata document requires a connected data file")
-        if not os.path.isfile(data.metadata_path):
-            raise RouteServiceError("the detached metadata document is not a readable file")
+        if not data.attachment_owner:
+            raise RouteServiceError("a detached metadata document requires a host attachment namespace")
+
+    if data.context_attachment_ref:
+        if not data.attachment_owner:
+            raise RouteServiceError("a context attachment requires a host attachment namespace")
+        if not data.context_object_id or not data.context_revision_id:
+            raise RouteServiceError("a context attachment requires object/revision identity")
 
 
 def _badge_policy(metadata_source: str) -> tuple[bool, str]:
@@ -231,12 +294,38 @@ def create_submission(actor: Actor, data: SubmissionInput) -> RouteSubmission:
     status = _initial_status_for_connection(data)
     fields = _normalize_source_fields(data)
 
-    # Capture the detached metadata document's byte identity at submission, so
-    # a later change of the document is detected instead of silently used.
-    if data.metadata_path and not fields["metadata_sha256"]:
-        digest, size = _sha256_file(data.metadata_path)
-        fields["metadata_sha256"] = digest
-        fields["metadata_size_bytes"] = size
+    # Resolve the host attachments server-side and capture their identity. The
+    # identity comes from the store, not from the submission values, so a
+    # submission cannot claim bytes it did not attach.
+    if data.connection_mode == CONNECTION_LOCAL:
+        attachment = _resolve_attachment_for_actor(
+            actor,
+            owner=data.attachment_owner or "",
+            reference=data.source_attachment_ref or "",
+            label="source",
+        )
+        fields["source_sha256"] = attachment.sha256
+        fields["source_size_bytes"] = attachment.size_bytes
+        fields["source_media_type"] = attachment.media_type
+    if data.metadata_attachment_ref:
+        document = _resolve_attachment_for_actor(
+            actor,
+            owner=data.attachment_owner or "",
+            reference=data.metadata_attachment_ref,
+            label="metadata document",
+        )
+        fields["metadata_sha256"] = document.sha256
+        fields["metadata_size_bytes"] = document.size_bytes
+        fields["metadata_media_type"] = document.media_type
+    if data.context_attachment_ref:
+        context = _resolve_attachment_for_actor(
+            actor,
+            owner=data.attachment_owner or "",
+            reference=data.context_attachment_ref,
+            label="context",
+        )
+        fields["context_sha256"] = context.sha256
+        fields["context_size_bytes"] = context.size_bytes
 
     submission = RouteSubmission.objects.create(
         route=data.route,
@@ -290,26 +379,39 @@ def apply_source_change(
     submission_id: int,
     *,
     actor: Actor,
-    new_source_path: str | None,
+    new_source_attachment_ref: str | None,
+    new_attachment_owner: str | None = None,
     new_source_object_id: str | None = None,
     new_source_revision_id: str | None = None,
-    new_source_sha256: str | None = None,
-    new_source_size_bytes: int | None = None,
     reason: str = "source changed",
 ) -> RouteSubmission:
     """Apply a source change and invalidate affected evidence.
 
+    The replacement is a host attachment reference, never a filesystem path.
     Disconnection/failure must not bypass required failing checks.
     """
     require_perm(actor, PERM_MANAGE_VERIFICATION)
     sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
-    old_identity = (sub.source_object_id, sub.source_revision_id, sub.source_sha256, sub.source_size_bytes, sub.source_path)
+    reference = new_source_attachment_ref or ""
+    owner = new_attachment_owner or sub.attachment_owner
+    attachment: Attachment | None = None
+    if reference:
+        attachment = _resolve_attachment_for_actor(
+            actor, owner=owner, reference=reference, label="source"
+        )
+    old_identity = (
+        sub.source_object_id,
+        sub.source_revision_id,
+        sub.source_sha256,
+        sub.source_size_bytes,
+        sub.source_attachment_ref,
+    )
     new_identity = (
         new_source_object_id or "",
         new_source_revision_id or "",
-        (new_source_sha256 or "").lower(),
-        new_source_size_bytes,
-        new_source_path or "",
+        attachment.sha256 if attachment else "",
+        attachment.size_bytes if attachment else None,
+        reference,
     )
     if old_identity == new_identity:
         return sub
@@ -318,11 +420,13 @@ def apply_source_change(
     sub.source_revision_id = new_identity[1]
     sub.source_sha256 = new_identity[2]
     sub.source_size_bytes = new_identity[3]
-    sub.source_path = new_identity[4]
+    sub.source_attachment_ref = new_identity[4]
+    if owner != sub.attachment_owner:
+        sub.attachment_owner = owner
     _apply_invalidation(sub, reason=reason)
 
     # Disconnecting a file must not bypass required failing check.
-    if sub.connection_mode == CONNECTION_LOCAL and not sub.source_path:
+    if sub.connection_mode == CONNECTION_LOCAL and not sub.source_attachment_ref:
         sub.attached_file_failure = True
         sub.verification_status = STATUS_FAIL
         sub.verification_detail = "required attached source disconnected after submission; fail-closed"
@@ -338,26 +442,46 @@ def apply_context_change(
     submission_id: int,
     *,
     actor: Actor,
-    new_context_path: str | None,
+    new_context_attachment_ref: str | None,
+    new_attachment_owner: str | None = None,
     new_context_object_id: str | None = None,
     new_context_revision_id: str | None = None,
-    new_context_sha256: str | None = None,
-    new_context_size_bytes: int | None = None,
     reason: str = "context/header changed",
 ) -> RouteSubmission:
     require_perm(actor, PERM_MANAGE_VERIFICATION)
     sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
-    old = (sub.context_object_id, sub.context_revision_id, sub.context_sha256, sub.context_size_bytes, sub.context_path)
+    reference = new_context_attachment_ref or ""
+    owner = new_attachment_owner or sub.attachment_owner
+    attachment: Attachment | None = None
+    if reference:
+        attachment = _resolve_attachment_for_actor(
+            actor, owner=owner, reference=reference, label="context"
+        )
+    old = (
+        sub.context_object_id,
+        sub.context_revision_id,
+        sub.context_sha256,
+        sub.context_size_bytes,
+        sub.context_attachment_ref,
+    )
     new = (
         new_context_object_id or "",
         new_context_revision_id or "",
-        (new_context_sha256 or "").lower(),
-        new_context_size_bytes,
-        new_context_path or "",
+        attachment.sha256 if attachment else "",
+        attachment.size_bytes if attachment else None,
+        reference,
     )
     if old == new:
         return sub
-    sub.context_object_id, sub.context_revision_id, sub.context_sha256, sub.context_size_bytes, sub.context_path = new
+    (
+        sub.context_object_id,
+        sub.context_revision_id,
+        sub.context_sha256,
+        sub.context_size_bytes,
+        sub.context_attachment_ref,
+    ) = new
+    if owner != sub.attachment_owner:
+        sub.attachment_owner = owner
     _apply_invalidation(sub, reason=reason)
     return sub
 
@@ -385,38 +509,40 @@ def apply_detached_metadata_change(
     submission_id: int,
     *,
     actor: Actor,
-    new_metadata_path: str | None,
+    new_metadata_attachment_ref: str | None,
+    new_attachment_owner: str | None = None,
     new_metadata_object_id: str | None = None,
     new_metadata_revision_id: str | None = None,
-    new_metadata_sha256: str | None = None,
-    new_metadata_size_bytes: int | None = None,
     reason: str = "detached metadata document changed",
 ) -> RouteSubmission:
     """Apply a detached metadata document change and invalidate its evidence.
 
     The document carries the file-bound checksum of the data file it describes,
-    so replacing it invalidates the table, the download and the badge.
+    so replacing it invalidates the table, the download and the badge. The
+    replacement is a host attachment reference, never a filesystem path.
     """
     require_perm(actor, PERM_MANAGE_VERIFICATION)
     sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
-    path = new_metadata_path or ""
-    digest = (new_metadata_sha256 or "").lower()
-    size = new_metadata_size_bytes
-    if path and not digest:
-        digest, size = _sha256_file(path)
+    reference = new_metadata_attachment_ref or ""
+    owner = new_attachment_owner or sub.attachment_owner
+    attachment: Attachment | None = None
+    if reference:
+        attachment = _resolve_attachment_for_actor(
+            actor, owner=owner, reference=reference, label="metadata document"
+        )
     old_identity = (
         sub.metadata_object_id,
         sub.metadata_revision_id,
         sub.metadata_sha256,
         sub.metadata_size_bytes,
-        sub.metadata_path,
+        sub.metadata_attachment_ref,
     )
     new_identity = (
         new_metadata_object_id or "",
         new_metadata_revision_id or "",
-        digest,
-        size,
-        path,
+        attachment.sha256 if attachment else "",
+        attachment.size_bytes if attachment else None,
+        reference,
     )
     if old_identity == new_identity:
         return sub
@@ -425,7 +551,9 @@ def apply_detached_metadata_change(
     sub.metadata_revision_id = new_identity[1]
     sub.metadata_sha256 = new_identity[2]
     sub.metadata_size_bytes = new_identity[3]
-    sub.metadata_path = new_identity[4]
+    sub.metadata_attachment_ref = new_identity[4]
+    if owner != sub.attachment_owner:
+        sub.attachment_owner = owner
     _apply_invalidation(sub, reason=reason)
     return sub
 
@@ -499,12 +627,11 @@ def _dispatch_detached_verification(submission: RouteSubmission) -> RouteSubmiss
     metadata_detail = ""
     values: dict[str, Any] = {}
     try:
+        document_attachment = resolve_metadata_attachment(submission)
         with metadata_snapshot(submission) as document:
-            kind = records.metadata_kind(submission.metadata_path)
+            kind = records.metadata_kind(document_attachment.filename)
             values = records.record_values(records.read_record_stream(document, kind))
-    except SourceUnavailable as exc:
-        metadata_detail = str(exc)
-    except records.RecordError as exc:
+    except (SourceUnavailable, AttachmentError, records.RecordError) as exc:
         metadata_detail = str(exc)
     except Exception as exc:
         metadata_detail = f"metadata document read failed: {type(exc).__name__}: {exc}"
@@ -528,11 +655,12 @@ def _dispatch_detached_verification(submission: RouteSubmission) -> RouteSubmiss
     declared = records.declared_checksum(values)
     if schema_status == "pass" and values:
         try:
+            source_attachment = resolve_source_attachment(submission)
             with source_snapshot(submission) as data:
                 computed = records.combined_file_bound_checksum_from_stream(
-                    data, values, records.carrier_kind(submission.source_path)
+                    data, values, records.kind_for_filename(source_attachment.filename)
                 )
-        except (SourceUnavailable, records.RecordError) as exc:
+        except (SourceUnavailable, AttachmentError, records.RecordError) as exc:
             integrity_detail = str(exc)
         else:
             if not declared:
@@ -656,20 +784,55 @@ def dispatch_verification(
     if sub.connection_mode != CONNECTION_LOCAL:
         raise RouteServiceError(f"unsupported connection mode: {sub.connection_mode}")
 
-    if not sub.source_path or not sub.source_object_id or not sub.source_revision_id:
+    if not sub.source_attachment_ref or not sub.source_object_id or not sub.source_revision_id:
         sub.attached_file_failure = True
         sub.verification_status = STATUS_FAIL
-        sub.verification_detail = "attached local source missing required identity/path; fail-closed"
+        sub.verification_detail = "attached local source missing required identity/reference; fail-closed"
         sub.approval_status = STATUS_FAIL
-        sub.approval_detail = "blocked: attached local source missing required identity/path"
+        sub.approval_detail = "blocked: attached local source missing required identity/reference"
         sub.optional_verified_badge_status = STATUS_INVALIDATED
         _set_dependency_placeholders(sub, reason="attached source identity missing")
         sub.save()
         return sub
 
+    # Resolve the host attachment server-side. A refused, missing or replaced
+    # attachment is reported accurately and blocks the required check.
+    try:
+        source_attachment = resolve_source_attachment(sub)
+    except AttachmentNotFound as exc:
+        sub.attached_file_failure = True
+        sub.verification_status = STATUS_FAIL
+        sub.verification_detail = f"attached local source is missing: {exc}"
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: the attached local source is missing"
+        sub.optional_verified_badge_status = STATUS_INVALIDATED
+        _set_dependency_placeholders(sub, reason="attached source missing")
+        sub.save()
+        return sub
+    except AttachmentIntegrityError as exc:
+        sub.attached_file_failure = True
+        sub.verification_status = STATUS_STALE
+        sub.verification_detail = f"attached local source was replaced: {exc}"
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: the attached local source no longer matches the captured revision"
+        sub.optional_verified_badge_status = STATUS_INVALIDATED
+        _set_dependency_placeholders(sub, reason="attached source replaced")
+        sub.save()
+        return sub
+    except (AttachmentRefused, AttachmentStoreUnavailable) as exc:
+        sub.attached_file_failure = True
+        sub.verification_status = STATUS_FAIL
+        sub.verification_detail = f"attached local source was refused: {exc}"
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: the attached local source reference was refused"
+        sub.optional_verified_badge_status = STATUS_INVALIDATED
+        _set_dependency_placeholders(sub, reason="attached source reference refused")
+        sub.save()
+        return sub
+
     # Pre-dispatch stale guard: stored revision identity must match current bytes.
     try:
-        observed_sha, observed_size = _sha256_file(sub.source_path)
+        observed_sha, observed_size = _sha256_file(source_attachment.path)
     except Exception as exc:
         sub.attached_file_failure = True
         sub.verification_status = STATUS_ERROR
@@ -700,7 +863,9 @@ def dispatch_verification(
         _set_dependency_placeholders(sub, reason="stale source identity")
         sub.save()
         return sub
-    if sub.context_path:
+
+    context_path: str | None = None
+    if sub.context_attachment_ref:
         if not sub.context_sha256 or sub.context_size_bytes is None:
             sub.attached_file_failure = True
             sub.verification_status = STATUS_FAIL
@@ -712,7 +877,19 @@ def dispatch_verification(
             sub.save()
             return sub
         try:
-            ctx_sha, ctx_size = _sha256_file(sub.context_path)
+            context_attachment = resolve_context_attachment(sub)
+            context_path = context_attachment.path
+            ctx_sha, ctx_size = _sha256_file(context_path)
+        except AttachmentIntegrityError as exc:
+            sub.attached_file_failure = True
+            sub.verification_status = STATUS_STALE
+            sub.verification_detail = f"context was replaced: {exc}"
+            sub.approval_status = STATUS_FAIL
+            sub.approval_detail = "blocked: stale context identity"
+            sub.optional_verified_badge_status = STATUS_INVALIDATED
+            _set_dependency_placeholders(sub, reason="stale context identity")
+            sub.save()
+            return sub
         except Exception as exc:
             sub.attached_file_failure = True
             sub.verification_status = STATUS_ERROR
@@ -734,7 +911,7 @@ def dispatch_verification(
             sub.save()
             return sub
 
-    if sub.metadata_source == METADATA_SUPPLIED and sub.metadata_path:
+    if sub.metadata_source == METADATA_SUPPLIED and sub.metadata_attachment_ref:
         # Detached metadata document: the connected data file carries no FH*
         # header for the worker to check, so the correspondence between the
         # separately supplied document and the connected bytes is established
@@ -746,11 +923,11 @@ def dispatch_verification(
         req = build_request(
             surface=sub.surface,
             request_id=request_id,
-            source_path=sub.source_path,
+            source_path=source_attachment.path,
             source_object_id=sub.source_object_id,
             source_revision_id=sub.source_revision_id,
             source_media_type=sub.source_media_type or None,
-            context_path=sub.context_path or None,
+            context_path=context_path,
             context_object_id=sub.context_object_id or None,
             context_revision_id=sub.context_revision_id or None,
         )

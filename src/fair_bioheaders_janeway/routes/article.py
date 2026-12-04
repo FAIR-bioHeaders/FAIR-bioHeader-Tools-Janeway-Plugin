@@ -41,7 +41,14 @@ from .enums import (
 )
 from .microdata import MicrodataError, parse_item_scope
 from .models import RouteSubmission
-from .source import SourceUnavailable, metadata_snapshot, source_snapshot
+from .source import (
+    SourceUnavailable,
+    metadata_snapshot,
+    resolve_metadata_attachment,
+    resolve_source_attachment,
+    source_snapshot,
+)
+from .storage import AttachmentError
 
 
 class ArticleRenderError(ValueError):
@@ -88,13 +95,14 @@ def _embedded_values(submission: RouteSubmission, *, required: bool = True) -> d
     revision, never from a live path, and the caller's replacement payload is
     never consulted for an embedded record.
     """
-    if not submission.source_path:
+    if not submission.source_attachment_ref:
         if required:
             raise ArticleRenderError("no connected carrier revision to read")
         return {}
     try:
+        attachment = resolve_source_attachment(submission)
         with source_snapshot(submission) as snapshot:
-            kind = records.carrier_kind(submission.source_path)
+            kind = records.kind_for_filename(attachment.filename)
             record = records.read_record_stream(snapshot, kind)
             values = records.record_values(record)
     except Exception as exc:
@@ -102,7 +110,7 @@ def _embedded_values(submission: RouteSubmission, *, required: bool = True) -> d
             # The connected file may carry no FH* header of its own; that is not
             # an error when the approved values come from somewhere else.
             return {}
-        if isinstance(exc, (SourceUnavailable, records.RecordError)):
+        if isinstance(exc, (SourceUnavailable, records.RecordError, AttachmentError)):
             raise ArticleRenderError(str(exc)) from exc
         raise ArticleRenderError(
             "Cannot extract metadata from the selected embedded revision"
@@ -114,14 +122,15 @@ def _embedded_values(submission: RouteSubmission, *, required: bool = True) -> d
 
 def _detached_values(submission: RouteSubmission) -> dict[str, Any]:
     """Read the separately supplied metadata document through Tools-Python."""
-    if not submission.metadata_path:
+    if not submission.metadata_attachment_ref:
         raise ArticleRenderError("no detached metadata document revision to read")
     try:
+        attachment = resolve_metadata_attachment(submission)
         with metadata_snapshot(submission) as snapshot:
-            kind = records.metadata_kind(submission.metadata_path)
+            kind = records.metadata_kind(attachment.filename)
             record = records.read_record_stream(snapshot, kind)
             values = records.record_values(record)
-    except SourceUnavailable as exc:
+    except (SourceUnavailable, AttachmentError) as exc:
         raise ArticleRenderError(str(exc)) from exc
     except records.RecordError as exc:
         raise ArticleRenderError(str(exc)) from exc
@@ -153,14 +162,14 @@ def approved_metadata_with_note(submission: RouteSubmission) -> tuple[dict[str, 
     if submission.metadata_source == METADATA_EMBEDDED:
         return _embedded_values(submission), ""
 
-    if submission.metadata_source == METADATA_SUPPLIED and submission.metadata_path:
+    if submission.metadata_source == METADATA_SUPPLIED and submission.metadata_attachment_ref:
         return _detached_values(submission), ""
 
     payload = submission.generated_metadata
     if not isinstance(payload, dict) or not payload:
         raise ArticleRenderError("no approved metadata values available for table/download")
 
-    if submission.connection_mode == CONNECTION_LOCAL and submission.source_path:
+    if submission.connection_mode == CONNECTION_LOCAL and submission.source_attachment_ref:
         embedded = _embedded_values(submission, required=False)
         if embedded:
             if embedded == payload:
@@ -296,16 +305,17 @@ def header_bytes(submission: RouteSubmission) -> bytes:
         raise ArticleRenderError(
             "this submission has no connected file, so it has no file-bound FH* header"
         )
-    if not submission.source_path:
+    if not submission.source_attachment_ref:
         raise ArticleRenderError("no connected file revision to take the header from")
 
     if submission.connection_mode == CONNECTION_LOCAL:
         try:
+            attachment = resolve_source_attachment(submission)
             with source_snapshot(submission) as snapshot:
                 content = snapshot.read()
-                kind = records.carrier_kind(submission.source_path)
+                kind = records.kind_for_filename(attachment.filename)
                 block = records.carrier_header_bytes(content, kind)
-        except SourceUnavailable as exc:
+        except (SourceUnavailable, AttachmentError) as exc:
             raise ArticleRenderError(str(exc)) from exc
         except records.RecordError:
             block = b""
@@ -366,7 +376,7 @@ def supplementary_files_html(
 ) -> str:
     links: list[str] = []
     if submission.connection_mode in {CONNECTION_LOCAL, CONNECTION_EXTERNAL} and (
-        submission.source_path
+        submission.source_attachment_ref
         or submission.source_object_id
         or submission.external_reference
     ):
@@ -397,7 +407,7 @@ def supplementary_files_html(
         links.append(
             f'<li><a class="fh-supplementary-metadata-json" href="{html.escape(json_url, quote=True)}">Metadata (JSON, approved values)</a></li>'
         )
-        if submission.metadata_path:
+        if submission.metadata_attachment_ref:
             links.append(
                 f'<li><a class="fh-supplementary-metadata-document" href="{html.escape(metadata_url, quote=True)}">Detached metadata document (supplied separately)</a></li>'
             )

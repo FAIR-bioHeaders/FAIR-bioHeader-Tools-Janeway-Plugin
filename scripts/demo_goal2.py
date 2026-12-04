@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -48,7 +49,7 @@ def check_offline_links(out):
         Links().feed(page.read_text(encoding="utf-8"))
 
 
-def setup():
+def setup(attachment_root: str = ""):
     if not settings.configured:
         settings.configure(
             SECRET_KEY="demo-not-secret",
@@ -65,6 +66,9 @@ def setup():
             FHJ_ENABLE_FORM_ROUTE=True,
             FHJ_ENABLE_REFERENCE_ROUTE=True,
             FHJ_ENABLE_HYBRID_ROUTE=False,
+            # The host-owned attachment store. The demo never hands the plugin
+            # a filesystem path.
+            FHJ_ATTACHMENT_ROOT=attachment_root or tempfile.mkdtemp(prefix="fhj-demo-attachments-"),
         )
     django.setup()
     from django.core.management import call_command
@@ -130,6 +134,9 @@ def main(out_dir: str):
         create_submission,
         dispatch_verification,
     )
+    from fair_bioheaders_janeway.routes.storage import get_attachment_store
+
+    store = get_attachment_store()
 
     actor = Actor(
         user_id="demo",
@@ -238,7 +245,25 @@ def main(out_dir: str):
     }
 
     # Scenario 2: separate metadata document and data file.
-    raw_sha, raw_size = _sha256(raw)
+    # The host ingests both files into its attachment store and hands the
+    # plugin only the namespace and the references.
+    s2_owner = store.new_owner()
+    s2_source_ref = store.register(
+        owner=s2_owner,
+        reference="assembly-data.fasta",
+        actor_id=actor.user_id,
+        upload_path=str(raw),
+        filename=raw.name,
+        media_type="text/plain",
+    ).reference
+    s2_document_ref = store.register(
+        owner=s2_owner,
+        reference="assembly-metadata.yaml",
+        actor_id=actor.user_id,
+        upload_path=str(document),
+        filename=document.name,
+        media_type="application/yaml",
+    ).reference
     s2 = create_submission(
         actor,
         SubmissionInput(
@@ -248,16 +273,13 @@ def main(out_dir: str):
             host_revision_id="rev-1",
             metadata_source=METADATA_SUPPLIED,
             connection_mode=CONNECTION_LOCAL,
-            source_path=str(raw),
+            attachment_owner=s2_owner,
+            source_attachment_ref=s2_source_ref,
             source_object_id="file-2",
             source_revision_id="file-rev-1",
-            source_sha256=raw_sha,
-            source_size_bytes=raw_size,
-            source_media_type="text/plain",
-            metadata_path=str(document),
+            metadata_attachment_ref=s2_document_ref,
             metadata_object_id="metadata-2",
             metadata_revision_id="metadata-rev-1",
-            metadata_media_type="application/yaml",
         ),
     )
     # before verification: no (verified) link
@@ -292,7 +314,15 @@ def main(out_dir: str):
     }
 
     # Scenario 3: embedded header and data in one connected file.
-    carrier_sha, carrier_size = _sha256(carrier)
+    s3_owner = store.new_owner()
+    s3_source_ref = store.register(
+        owner=s3_owner,
+        reference="assembly.fhr.fa",
+        actor_id=actor.user_id,
+        upload_path=str(carrier),
+        filename=carrier.name,
+        media_type="text/plain",
+    ).reference
     s3 = create_submission(
         actor,
         SubmissionInput(
@@ -302,12 +332,10 @@ def main(out_dir: str):
             host_revision_id="rev-1",
             metadata_source=METADATA_EMBEDDED,
             connection_mode=CONNECTION_LOCAL,
-            source_path=str(carrier),
+            attachment_owner=s3_owner,
+            source_attachment_ref=s3_source_ref,
             source_object_id="file-3",
             source_revision_id="file-rev-1",
-            source_sha256=carrier_sha,
-            source_size_bytes=carrier_size,
-            source_media_type="text/plain",
         ),
     )
     s3 = dispatch_verification(s3.pk, actor=actor, timeout_s=120.0)

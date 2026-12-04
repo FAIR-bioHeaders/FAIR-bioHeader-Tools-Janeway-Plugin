@@ -1,5 +1,12 @@
 # MPL-2.0
-"""Capture bounded, identity-checked local demo attachments before use."""
+"""Capture bounded, identity-checked host attachments before use.
+
+The connected file, the detached metadata document and the context file are
+addressed by a host attachment reference. The store resolves the reference
+server-side (routes/storage.py); this module turns the resolved attachment
+into a bounded snapshot of the captured bytes, so no caller ever holds or
+sees a server path.
+"""
 
 import hashlib
 import tempfile
@@ -7,10 +14,52 @@ import tempfile
 from django.conf import settings
 
 from .enums import CONNECTION_LOCAL
+from .storage import Attachment, AttachmentError, get_attachment_store
 
 
 class SourceUnavailable(ValueError):
     pass
+
+
+def resolve_source_attachment(submission) -> Attachment:
+    """Resolve the connected file's host attachment reference, server-side."""
+    if submission.connection_mode != CONNECTION_LOCAL:
+        raise SourceUnavailable("Selected local source revision is unavailable")
+    if not submission.attachment_owner or not submission.source_attachment_ref:
+        raise SourceUnavailable("Selected local source revision is unavailable")
+    store = get_attachment_store()
+    return store.resolve(
+        owner=submission.attachment_owner,
+        reference=submission.source_attachment_ref,
+        expected_sha256=submission.source_sha256 or None,
+        expected_size_bytes=submission.source_size_bytes,
+    )
+
+
+def resolve_metadata_attachment(submission) -> Attachment:
+    """Resolve the detached metadata document's host attachment reference."""
+    if not submission.attachment_owner or not submission.metadata_attachment_ref:
+        raise SourceUnavailable("Selected metadata document revision is unavailable")
+    store = get_attachment_store()
+    return store.resolve(
+        owner=submission.attachment_owner,
+        reference=submission.metadata_attachment_ref,
+        expected_sha256=submission.metadata_sha256 or None,
+        expected_size_bytes=submission.metadata_size_bytes,
+    )
+
+
+def resolve_context_attachment(submission) -> Attachment:
+    """Resolve the context file's host attachment reference."""
+    if not submission.attachment_owner or not submission.context_attachment_ref:
+        raise SourceUnavailable("Selected context revision is unavailable")
+    store = get_attachment_store()
+    return store.resolve(
+        owner=submission.attachment_owner,
+        reference=submission.context_attachment_ref,
+        expected_sha256=submission.context_sha256 or None,
+        expected_size_bytes=submission.context_size_bytes,
+    )
 
 
 def _snapshot(path: str, expected_sha256: str, expected_size: int, label: str):
@@ -44,17 +93,12 @@ def _snapshot(path: str, expected_sha256: str, expected_size: int, label: str):
 
 def source_snapshot(submission):
     """Return a caller-owned snapshot of the selected revision, never a live path."""
-    if (
-        submission.connection_mode != CONNECTION_LOCAL
-        or not submission.source_path
-        or not submission.source_object_id
-        or not submission.source_revision_id
-        or not submission.source_sha256
-        or submission.source_size_bytes is None
-    ):
-        raise SourceUnavailable("Selected local source revision is unavailable")
+    try:
+        attachment = resolve_source_attachment(submission)
+    except AttachmentError as exc:
+        raise SourceUnavailable(str(exc)) from exc
     return _snapshot(
-        submission.source_path,
+        attachment.path,
         submission.source_sha256,
         submission.source_size_bytes,
         "source",
@@ -67,17 +111,27 @@ def metadata_snapshot(submission):
     The document is captured with the same bound and identity check as the
     connected source, so a changed document is refused instead of displayed.
     """
-    if (
-        not submission.metadata_path
-        or not submission.metadata_object_id
-        or not submission.metadata_revision_id
-        or not submission.metadata_sha256
-        or submission.metadata_size_bytes is None
-    ):
-        raise SourceUnavailable("Selected metadata document revision is unavailable")
+    try:
+        attachment = resolve_metadata_attachment(submission)
+    except AttachmentError as exc:
+        raise SourceUnavailable(str(exc)) from exc
     return _snapshot(
-        submission.metadata_path,
+        attachment.path,
         submission.metadata_sha256,
         submission.metadata_size_bytes,
         "metadata document",
+    )
+
+
+def context_snapshot(submission):
+    """Return a caller-owned snapshot of the context file."""
+    try:
+        attachment = resolve_context_attachment(submission)
+    except AttachmentError as exc:
+        raise SourceUnavailable(str(exc)) from exc
+    return _snapshot(
+        attachment.path,
+        submission.context_sha256,
+        submission.context_size_bytes,
+        "context",
     )
