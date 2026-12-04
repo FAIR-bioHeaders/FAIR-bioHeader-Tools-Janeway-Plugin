@@ -208,11 +208,16 @@ def _set_dependency_placeholders(submission: RouteSubmission, *, reason: str | N
     # The bounded slice renders the table and its table-derived download, but
     # the #17 production integration is still open. Invalidation keeps the
     # dependency honest: invalidated evidence is not presented as available.
-    prefix = f"invalidated: {reason}; " if reason else ""
-    submission.table_status = "invalidated" if reason else STATUS_DEMO_AVAILABLE
-    submission.download_status = "invalidated" if reason else STATUS_DEMO_AVAILABLE
-    submission.table_detail = f"{prefix}bounded_demo_table_available; pending_dependency:#17 production integration"
-    submission.download_detail = f"{prefix}bounded_demo_download_available; pending_dependency:#17 production integration"
+    if reason:
+        submission.table_status = "invalidated"
+        submission.download_status = "invalidated"
+        submission.table_detail = f"invalidated: {reason}; pending_dependency:#17 production integration"
+        submission.download_detail = f"invalidated: {reason}; pending_dependency:#17 production integration"
+    else:
+        submission.table_status = STATUS_DEMO_AVAILABLE
+        submission.download_status = STATUS_DEMO_AVAILABLE
+        submission.table_detail = "bounded_demo_table_available; pending_dependency:#17 production integration"
+        submission.download_detail = "bounded_demo_download_available; pending_dependency:#17 production integration"
 
 
 @transaction.atomic
