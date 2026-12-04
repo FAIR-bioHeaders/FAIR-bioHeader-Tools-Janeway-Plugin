@@ -10,11 +10,12 @@ sees a server path.
 
 import hashlib
 import tempfile
+from pathlib import Path
 
 from django.conf import settings
 
 from .enums import CONNECTION_LOCAL
-from .storage import Attachment, AttachmentError, get_attachment_store
+from .storage import Attachment, AttachmentError, get_attachment_store, host_submission_key
 
 
 class SourceUnavailable(ValueError):
@@ -31,6 +32,7 @@ def resolve_source_attachment(submission) -> Attachment:
     return store.resolve(
         owner=submission.attachment_owner,
         reference=submission.source_attachment_ref,
+        submission_key=host_submission_key(submission.surface, submission.host_object_id),
         expected_sha256=submission.source_sha256 or None,
         expected_size_bytes=submission.source_size_bytes,
     )
@@ -44,6 +46,7 @@ def resolve_metadata_attachment(submission) -> Attachment:
     return store.resolve(
         owner=submission.attachment_owner,
         reference=submission.metadata_attachment_ref,
+        submission_key=host_submission_key(submission.surface, submission.host_object_id),
         expected_sha256=submission.metadata_sha256 or None,
         expected_size_bytes=submission.metadata_size_bytes,
     )
@@ -57,6 +60,7 @@ def resolve_context_attachment(submission) -> Attachment:
     return store.resolve(
         owner=submission.attachment_owner,
         reference=submission.context_attachment_ref,
+        submission_key=host_submission_key(submission.surface, submission.host_object_id),
         expected_sha256=submission.context_sha256 or None,
         expected_size_bytes=submission.context_size_bytes,
     )
@@ -103,6 +107,34 @@ def source_snapshot(submission):
         submission.source_size_bytes,
         "source",
     )
+
+
+def staged_attachment(
+    attachment,
+    *,
+    expected_sha256: str,
+    expected_size: int,
+    label: str,
+):
+    """Stage the verified bytes under the host-recorded file name.
+
+    The shared report infers the carrier format from the file suffix, so the
+    staged copy keeps the suffix the host recorded when it ingested the
+    attachment. The store path itself never leaves the server.
+    """
+    suffix = Path(attachment.filename).suffix
+    if len(suffix) > 16 or "/" in suffix or "\\" in suffix:
+        suffix = ""
+    staged = tempfile.NamedTemporaryFile(prefix="fhj-attachment-", suffix=suffix)
+    try:
+        with _snapshot(attachment.path, expected_sha256, expected_size, label) as snapshot:
+            staged.write(snapshot.read())
+        staged.flush()
+        staged.seek(0)
+    except Exception:
+        staged.close()
+        raise
+    return staged
 
 
 def metadata_snapshot(submission):

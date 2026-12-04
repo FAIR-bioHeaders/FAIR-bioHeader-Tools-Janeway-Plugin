@@ -116,7 +116,7 @@ if HAS_DJANGO:
             self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
             src = td / "data.fhr.fa"
             make_valid_fhr_fasta(src)
-            owner, ref, attachment = register_attachment(src, actor_id="u1")
+            owner, ref, attachment = register_attachment(src, actor_id="u1", host_object_id="a2")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -156,7 +156,7 @@ if HAS_DJANGO:
             self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
             src = td / "embedded.fhr.fa"
             make_valid_fhr_fasta(src)
-            owner, ref, attachment = register_attachment(src, actor_id="u1")
+            owner, ref, attachment = register_attachment(src, actor_id="u1", host_object_id="a3")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -228,7 +228,7 @@ if HAS_DJANGO:
             self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
             src = td / "embedded.fhr.fa"
             make_valid_fhr_fasta(src)
-            owner, ref, attachment = register_attachment(src, actor_id="u1")
+            owner, ref, attachment = register_attachment(src, actor_id="u1", host_object_id="a6")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -330,7 +330,7 @@ if HAS_DJANGO:
             td = self.enterContext(tempfile.TemporaryDirectory())
             src = Path(td) / "private-source.fhr.fa"
             make_valid_fhr_fasta(src)
-            owner, ref, _attachment = register_attachment(src, actor_id="u1")
+            owner, ref, _attachment = register_attachment(src, actor_id="u1", host_object_id="embedded")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -583,10 +583,10 @@ if HAS_DJANGO:
         def detached_submission(self, document=None, source=None, owner=None):
             source = source or self.raw
             document = document or self.document
-            owner = owner or register_attachment(source, actor_id="u1")[0]
-            ref = register_attachment(source, owner=owner, actor_id="u1")[1]
+            owner = owner or register_attachment(source, actor_id="u1", host_object_id="detached")[0]
+            ref = register_attachment(source, owner=owner, actor_id="u1", host_object_id="detached")[1]
             document_ref = register_attachment(
-                document, owner=owner, actor_id="u1"
+                document, owner=owner, actor_id="u1", host_object_id="detached"
             )[1]
             submission = create_submission(
                 actor(),
@@ -656,7 +656,7 @@ if HAS_DJANGO:
             replacement = self.td / "replacement-metadata.yaml"
             replacement.write_bytes(self.document.read_bytes())
             replacement_ref = register_attachment(
-                replacement, owner=_owner, actor_id="u1"
+                replacement, owner=_owner, actor_id="u1", host_object_id="detached"
             )[1]
             sub = apply_detached_metadata_change(
                 sub.pk,
@@ -694,7 +694,7 @@ if HAS_DJANGO:
             self.assertEqual(artifact.media_type, "text/plain")
 
         def test_embedded_header_download_is_the_carrier_bytes(self):
-            owner, ref, attachment = register_attachment(self.carrier, actor_id="u1")
+            owner, ref, attachment = register_attachment(self.carrier, actor_id="u1", host_object_id="embedded")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -747,7 +747,7 @@ if HAS_DJANGO:
         def test_supplied_payload_that_contradicts_the_file_is_disclosed(self):
             # The connected file is the verified revision; a payload that
             # disagrees with it is not displayed as the approved values.
-            owner, ref, attachment = register_attachment(self.carrier, actor_id="u1")
+            owner, ref, attachment = register_attachment(self.carrier, actor_id="u1", host_object_id="contradiction")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -785,7 +785,7 @@ if HAS_DJANGO:
             self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
             raw = td / "data.fasta"
             raw.write_bytes(b">chr1\nACGTACGT\n")
-            owner, ref, attachment = register_attachment(raw, actor_id="u1")
+            owner, ref, attachment = register_attachment(raw, actor_id="u1", host_object_id="payload")
             sub = create_submission(
                 actor(),
                 SubmissionInput(

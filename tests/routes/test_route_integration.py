@@ -185,7 +185,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "bad.fhr.fasta"
             make_integrity_bad_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -206,7 +206,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -229,7 +229,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -240,7 +240,7 @@ if HAS_DJANGO:
             # change source revision
             p2 = Path(td) / "ok2.fhr.fasta"
             make_valid_fhr_fasta(p2, genome="Changedus")
-            _owner2, ref2, _attachment2 = register_attachment(p2, owner=owner, actor_id="u1")
+            _owner2, ref2, _attachment2 = register_attachment(p2, owner=owner, actor_id="u1", host_object_id="a1")
             sub = apply_source_change(sub.pk, actor=actor, new_source_attachment_ref=ref2, new_source_object_id="obj1", new_source_revision_id="rev2")
             self.assertEqual(sub.verification_status, STATUS_INVALIDATED)
             self.assertEqual(sub.approval_status, STATUS_INVALIDATED)
@@ -255,12 +255,12 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             ctx = Path(td) / "ctx.json"
             ctx.write_text("{}", encoding="utf-8")
             _cowner, cref, _cattachment = register_attachment(
                 ctx, owner=owner, actor_id="u1"
-            )
+            , host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -269,7 +269,7 @@ if HAS_DJANGO:
             ))
             ctx2 = Path(td) / "ctx2.json"
             ctx2.write_text("{\"changed\":true}", encoding="utf-8")
-            _cowner2, cref2, _cattachment2 = register_attachment(ctx2, owner=owner, actor_id="u1")
+            _cowner2, cref2, _cattachment2 = register_attachment(ctx2, owner=owner, actor_id="u1", host_object_id="a1")
             sub = apply_context_change(sub.pk, actor=actor, new_context_attachment_ref=cref2, new_context_object_id="ctx1", new_context_revision_id="crev2")
             self.assertEqual(sub.verification_status, STATUS_INVALIDATED)
             self.assertEqual(sub.table_status, "invalidated")
@@ -281,7 +281,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -294,7 +294,7 @@ if HAS_DJANGO:
             tampered.write_text(
                 tampered.read_text().replace("ACGTACGT", "ACGTACGA"), encoding="utf-8"
             )
-            replace_attachment(owner, ref, tampered, actor_id="u1")
+            replace_attachment(owner, ref, tampered, actor_id="u1", host_object_id="a1")
             sub = dispatch_verification(sub.pk, actor=actor)
             self.assertIn(sub.verification_status, {STATUS_STALE, STATUS_ERROR, STATUS_FAIL})
             self.assertTrue(sub.attached_file_failure)
@@ -325,7 +325,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "bad.fhr.fasta"
             make_integrity_bad_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -383,7 +383,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_EMBEDDED, connection_mode=CONNECTION_LOCAL,
@@ -434,7 +434,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p, genome="Original")
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -443,7 +443,7 @@ if HAS_DJANGO:
             # The host replaces the stored attachment before dispatch.
             replaced = Path(td) / "replaced.fhr.fasta"
             make_valid_fhr_fasta(replaced, genome="ReplacedGenome")
-            replace_attachment(owner, ref, replaced, actor_id="u1")
+            replace_attachment(owner, ref, replaced, actor_id="u1", host_object_id="a1")
             sub = dispatch_verification(sub.pk, actor=actor)
             self.assertEqual(sub.verification_status, STATUS_STALE)
             self.assertTrue(sub.attached_file_failure)
@@ -456,10 +456,10 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             ctx = Path(td) / "ctx.json"
             ctx.write_text("{}", encoding="utf-8")
-            _cowner, cref, _cattachment = register_attachment(ctx, owner=owner, actor_id="u1")
+            _cowner, cref, _cattachment = register_attachment(ctx, owner=owner, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -469,7 +469,7 @@ if HAS_DJANGO:
             # The stored context bytes are replaced before dispatch.
             replaced_ctx = Path(td) / "replaced-ctx.json"
             replaced_ctx.write_text("{\"replaced\":true}", encoding="utf-8")
-            replace_attachment(owner, cref, replaced_ctx, actor_id="u1")
+            replace_attachment(owner, cref, replaced_ctx, actor_id="u1", host_object_id="a1")
             sub = dispatch_verification(sub.pk, actor=actor)
             self.assertEqual(sub.verification_status, STATUS_STALE)
             self.assertTrue(sub.attached_file_failure)
@@ -481,7 +481,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_SUPPLIED, connection_mode=CONNECTION_LOCAL,
@@ -505,7 +505,7 @@ if HAS_DJANGO:
             td = tempfile.mkdtemp()
             p = Path(td) / "ok.fhr.fasta"
             make_valid_fhr_fasta(p)
-            owner, ref, attachment = register_attachment(p, actor_id="u1")
+            owner, ref, attachment = register_attachment(p, actor_id="u1", host_object_id="a1")
             sub = create_submission(actor, SubmissionInput(
                 route=ROUTE_FORM, surface="journal", host_object_id="a1", host_revision_id="r1",
                 metadata_source=METADATA_GENERATED, connection_mode=CONNECTION_LOCAL,

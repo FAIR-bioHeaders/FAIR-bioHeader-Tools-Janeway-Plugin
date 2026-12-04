@@ -3,6 +3,36 @@
 from django.db import migrations, models
 
 
+def invalidate_legacy_attachments(apps, schema_editor):
+    """Invalidate the evidence bound to a path that this migration drops.
+
+    A legacy row addressed its attachment by filesystem path. The boundary
+    replaces that locator with a host attachment reference, so the attachment
+    cannot be re-bound by the migration itself. The verification, approval,
+    table/download and badge evidence of such a row therefore cannot be
+    preserved and is invalidated instead of being kept next to an unreadable
+    attachment.
+    """
+    RouteSubmission = apps.get_model("fhj_routes", "RouteSubmission")
+    legacy = RouteSubmission.objects.filter(
+        models.Q(source_path__gt="") | models.Q(metadata_path__gt="") | models.Q(context_path__gt="")
+    )
+    for submission in legacy:
+        submission.verification_status = "invalidated"
+        submission.verification_detail = (
+            "invalidated: the attachment locator was removed; re-ingest the attachment "
+            "through the host attachment store and verify again"
+        )
+        submission.approval_status = "invalidated"
+        submission.approval_detail = "invalidated: the attachment locator was removed"
+        submission.optional_verified_badge_status = "invalidated"
+        submission.table_status = "invalidated"
+        submission.table_detail = "invalidated: the attachment locator was removed"
+        submission.download_status = "invalidated"
+        submission.download_detail = "invalidated: the attachment locator was removed"
+        submission.save()
+
+
 class Migration(migrations.Migration):
     """Replace author-supplied paths with host-owned attachment references.
 
@@ -15,6 +45,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(invalidate_legacy_attachments, migrations.RunPython.noop),
         migrations.AddField(
             model_name="routesubmission",
             name="attachment_owner",

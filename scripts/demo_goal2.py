@@ -134,7 +134,10 @@ def main(out_dir: str):
         create_submission,
         dispatch_verification,
     )
-    from fair_bioheaders_janeway.routes.storage import get_attachment_store
+    from fair_bioheaders_janeway.routes.storage import (
+        get_attachment_store,
+        host_submission_key,
+    )
 
     store = get_attachment_store()
 
@@ -252,6 +255,7 @@ def main(out_dir: str):
         owner=s2_owner,
         reference="assembly-data.fasta",
         actor_id=actor.user_id,
+        submission_key=host_submission_key("journal", "article-demo-2"),
         upload_path=str(raw),
         filename=raw.name,
         media_type="text/plain",
@@ -260,6 +264,7 @@ def main(out_dir: str):
         owner=s2_owner,
         reference="assembly-metadata.yaml",
         actor_id=actor.user_id,
+        submission_key=host_submission_key("journal", "article-demo-2"),
         upload_path=str(document),
         filename=document.name,
         media_type="application/yaml",
@@ -319,6 +324,7 @@ def main(out_dir: str):
         owner=s3_owner,
         reference="assembly.fhr.fa",
         actor_id=actor.user_id,
+        submission_key=host_submission_key("journal", "article-demo-3"),
         upload_path=str(carrier),
         filename=carrier.name,
         media_type="text/plain",

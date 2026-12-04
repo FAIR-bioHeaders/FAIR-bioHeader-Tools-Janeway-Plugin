@@ -32,6 +32,11 @@ from pathlib import Path
 from django.conf import settings
 from django.utils.module_loading import import_string
 
+try:  # pragma: no cover - POSIX only
+    import fcntl
+except ImportError:  # pragma: no cover - the lock degrades to a no-op
+    fcntl = None  # type: ignore[assignment]
+
 # A storage reference is a single path component with a conservative
 # character set. Separators, traversal segments and absolute paths cannot
 # satisfy it, so a reference is never usable as a path.
@@ -71,6 +76,10 @@ class Attachment:
 
     ``path`` is the server-resolved location. It is never rendered, never
     stored on a submission and never returned to a client.
+
+    ``submission_key`` is the host's identity of the submission the attachment
+    belongs to. It binds the namespace to one host submission, so a namespace
+    cannot be reused for another submission.
     """
 
     owner: str
@@ -81,6 +90,7 @@ class Attachment:
     size_bytes: int
     registered_by: str
     media_type: str = ""
+    submission_key: str = ""
 
 
 def safe_component(value: str, label: str) -> str:
@@ -100,6 +110,20 @@ def safe_component(value: str, label: str) -> str:
     if value.casefold() in RESERVED_REFERENCES:
         raise AttachmentRefused(f"the {label} reference is reserved by the store")
     return value
+
+
+def host_submission_key(surface: str, host_object_id: str) -> str:
+    """The host identity of the submission an attachment belongs to.
+
+    The key binds an attachment namespace to one host submission, so a
+    namespace cannot be reused for a different submission. It is derived from
+    the host-assigned submission identity, never from a submitted file.
+    """
+    if not isinstance(surface, str) or not surface:
+        raise AttachmentRefused("the host submission identity is incomplete")
+    if not isinstance(host_object_id, str) or not host_object_id:
+        raise AttachmentRefused("the host submission identity is incomplete")
+    return f"{surface}:{host_object_id}"
 
 
 def _is_within(candidate: Path, root: Path) -> bool:
@@ -130,6 +154,7 @@ class AttachmentStore(abc.ABC):
         owner: str,
         reference: str,
         actor_id: str,
+        submission_key: str,
         upload_path: str,
         filename: str | None = None,
         media_type: str = "",
@@ -142,6 +167,7 @@ class AttachmentStore(abc.ABC):
         *,
         owner: str,
         reference: str,
+        submission_key: str,
         expected_sha256: str | None = None,
         expected_size_bytes: int | None = None,
     ) -> Attachment:
@@ -199,13 +225,33 @@ class LocalAttachmentStore(AttachmentStore):
             raise AttachmentRefused("the attachment manifest directory is a symbolic link")
         store_dir.mkdir(mode=0o700, exist_ok=True)
         path = self._manifest_path(directory)
-        tmp = store_dir / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.part"
+        tmp = store_dir / f".manifest-{uuid.uuid4().hex}.part"
         try:
             tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
             os.replace(tmp, path)
         finally:
             if tmp.exists():
                 tmp.unlink()
+
+    def _namespace_lock(self, directory: Path):
+        """Serialize the manifest read-modify-write for one namespace.
+
+        Without the lock, two concurrent registrations into the same namespace
+        could each read the manifest before either wrote it, and the second
+        write would discard the first registration.
+        """
+        store_dir = self._manifest_directory(directory)
+        store_dir.mkdir(mode=0o700, exist_ok=True)
+        lock_path = store_dir / "namespace.lock"
+        if fcntl is None:  # pragma: no cover - POSIX only
+            return None
+        handle = lock_path.open("a+")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except Exception:  # pragma: no cover - locking is best effort
+            handle.close()
+            return None
+        return handle
 
     def _stored_path(self, owner: str, reference: str) -> Path:
         directory = self._namespace(owner)
@@ -229,6 +275,7 @@ class LocalAttachmentStore(AttachmentStore):
         owner: str,
         reference: str,
         actor_id: str,
+        submission_key: str,
         upload_path: str,
         filename: str | None = None,
         media_type: str = "",
@@ -239,6 +286,9 @@ class LocalAttachmentStore(AttachmentStore):
             # The registering account is part of the binding: an attachment
             # without one could not be authorized later.
             raise AttachmentRefused("the attachment must record the account that ingested it")
+        if not isinstance(submission_key, str) or not submission_key:
+            # The namespace is bound to one host submission.
+            raise AttachmentRefused("the attachment must record the host submission it belongs to")
         upload = Path(upload_path)
         if not upload.is_file():
             raise AttachmentNotFound("the uploaded file is missing")
@@ -254,45 +304,55 @@ class LocalAttachmentStore(AttachmentStore):
 
         # The namespace manifest is read before anything is written: two
         # references that differ only in case would share one file on a
-        # case-insensitive filesystem, so the second one is refused.
-        manifest = self._read_manifest(real_dir)
-        folded = reference.casefold()
-        for existing in manifest:
-            if existing.casefold() == folded and existing != reference:
-                raise AttachmentRefused(
-                    "the attachment reference differs only in case from a stored attachment"
-                )
-
-        digest = hashlib.sha256()
-        size = 0
-        target = real_dir / reference
-        tmp = real_dir / f".{reference}.{uuid.uuid4().hex}.part"
+        # case-insensitive filesystem, so the second one is refused. The read
+        # and the write are serialized, so a concurrent registration cannot
+        # discard this one.
+        lock = self._namespace_lock(real_dir)
         try:
-            with upload.open("rb") as source, tmp.open("wb") as sink:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    size += len(chunk)
-                    if size > self.max_bytes:
-                        raise AttachmentRefused("the attachment exceeds the store size limit")
-                    digest.update(chunk)
-                    sink.write(chunk)
-            os.replace(tmp, target)
-        except Exception:
-            if tmp.exists():
-                tmp.unlink()
-            raise
-        finally:
-            if tmp.exists():
-                tmp.unlink()
+            manifest = self._read_manifest(real_dir)
+            folded = reference.casefold()
+            for existing in manifest:
+                if existing.casefold() == folded and existing != reference:
+                    raise AttachmentRefused(
+                        "the attachment reference differs only in case from a stored attachment"
+                    )
 
-        record = {
-            "filename": filename or upload.name,
-            "media_type": media_type or "",
-            "registered_by": actor_id,
-            "sha256": digest.hexdigest(),
-            "size_bytes": size,
-        }
-        manifest[reference] = record
-        self._write_manifest(real_dir, manifest)
+            digest = hashlib.sha256()
+            size = 0
+            target = real_dir / reference
+            # A fixed-length temporary name: a long reference would exceed the
+            # component limit of the filesystem.
+            tmp = real_dir / f".ingest-{uuid.uuid4().hex}.part"
+            try:
+                with upload.open("rb") as source, tmp.open("wb") as sink:
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        size += len(chunk)
+                        if size > self.max_bytes:
+                            raise AttachmentRefused("the attachment exceeds the store size limit")
+                        digest.update(chunk)
+                        sink.write(chunk)
+                os.replace(tmp, target)
+            except Exception:
+                if tmp.exists():
+                    tmp.unlink()
+                raise
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+
+            record = {
+                "filename": filename or upload.name,
+                "media_type": media_type or "",
+                "registered_by": actor_id,
+                "submission_key": submission_key,
+                "sha256": digest.hexdigest(),
+                "size_bytes": size,
+            }
+            manifest[reference] = record
+            self._write_manifest(real_dir, manifest)
+        finally:
+            if lock is not None:
+                lock.close()
         return Attachment(
             owner=owner,
             reference=reference,
@@ -302,6 +362,7 @@ class LocalAttachmentStore(AttachmentStore):
             size_bytes=record["size_bytes"],
             registered_by=record["registered_by"],
             media_type=record["media_type"],
+            submission_key=record.get("submission_key", ""),
         )
 
     def resolve(
@@ -309,6 +370,7 @@ class LocalAttachmentStore(AttachmentStore):
         *,
         owner: str,
         reference: str,
+        submission_key: str,
         expected_sha256: str | None = None,
         expected_size_bytes: int | None = None,
     ) -> Attachment:
@@ -318,6 +380,13 @@ class LocalAttachmentStore(AttachmentStore):
         record = self._read_manifest(directory).get(reference)
         if not isinstance(record, dict):
             raise AttachmentNotFound("the attachment reference is not registered in this namespace")
+        # The namespace belongs to one host submission: a reference may not be
+        # used for a different submission.
+        registered_for = str(record.get("submission_key", ""))
+        if not submission_key or registered_for != submission_key:
+            raise AttachmentRefused(
+                "the attachment belongs to a different host submission"
+            )
         path = self._stored_path(owner, reference)
         if expected_sha256 and str(record.get("sha256", "")).lower() != expected_sha256.lower():
             raise AttachmentIntegrityError(
@@ -336,6 +405,7 @@ class LocalAttachmentStore(AttachmentStore):
             size_bytes=int(record.get("size_bytes", 0)),
             registered_by=str(record.get("registered_by", "")),
             media_type=str(record.get("media_type", "")),
+            submission_key=registered_for,
         )
 
 

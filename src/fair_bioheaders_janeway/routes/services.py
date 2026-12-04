@@ -56,6 +56,7 @@ from .source import (
     resolve_metadata_attachment,
     resolve_source_attachment,
     source_snapshot,
+    staged_attachment,
 )
 from .storage import (
     Attachment,
@@ -65,6 +66,7 @@ from .storage import (
     AttachmentRefused,
     AttachmentStoreUnavailable,
     get_attachment_store,
+    host_submission_key,
 )
 from . import records
 
@@ -73,6 +75,7 @@ def resolve_attachment(
     *,
     owner: str,
     reference: str,
+    submission_key: str,
     expected_sha256: str | None = None,
     expected_size_bytes: int | None = None,
 ) -> Attachment:
@@ -81,6 +84,7 @@ def resolve_attachment(
     return store.resolve(
         owner=owner,
         reference=reference,
+        submission_key=submission_key,
         expected_sha256=expected_sha256,
         expected_size_bytes=expected_size_bytes,
     )
@@ -211,11 +215,14 @@ def _resolve_attachment_for_actor(
     *,
     owner: str,
     reference: str,
+    submission_key: str,
     label: str,
 ) -> Attachment:
     """Resolve a host attachment reference server-side, for this actor."""
     try:
-        attachment = resolve_attachment(owner=owner, reference=reference)
+        attachment = resolve_attachment(
+            owner=owner, reference=reference, submission_key=submission_key
+        )
     except AttachmentError as exc:
         raise RouteServiceError(f"{label} attachment could not be resolved: {exc}") from exc
     _authorize_attachment(actor, attachment, label)
@@ -345,6 +352,7 @@ def create_submission(actor: Actor, data: SubmissionInput) -> RouteSubmission:
             actor,
             owner=data.attachment_owner or "",
             reference=data.source_attachment_ref or "",
+            submission_key=host_submission_key(data.surface, data.host_object_id),
             label="source",
         )
         fields["source_sha256"] = attachment.sha256
@@ -355,6 +363,7 @@ def create_submission(actor: Actor, data: SubmissionInput) -> RouteSubmission:
             actor,
             owner=data.attachment_owner or "",
             reference=data.metadata_attachment_ref,
+            submission_key=host_submission_key(data.surface, data.host_object_id),
             label="metadata document",
         )
         fields["metadata_sha256"] = document.sha256
@@ -365,6 +374,7 @@ def create_submission(actor: Actor, data: SubmissionInput) -> RouteSubmission:
             actor,
             owner=data.attachment_owner or "",
             reference=data.context_attachment_ref,
+            submission_key=host_submission_key(data.surface, data.host_object_id),
             label="context",
         )
         fields["context_sha256"] = context.sha256
@@ -441,7 +451,11 @@ def apply_source_change(
     attachment: Attachment | None = None
     if reference:
         attachment = _resolve_attachment_for_actor(
-            actor, owner=owner, reference=reference, label="source"
+            actor,
+            owner=owner,
+            reference=reference,
+            submission_key=host_submission_key(sub.surface, sub.host_object_id),
+            label="source",
         )
     old_identity = (
         sub.source_object_id,
@@ -497,7 +511,11 @@ def apply_context_change(
     attachment: Attachment | None = None
     if reference:
         attachment = _resolve_attachment_for_actor(
-            actor, owner=owner, reference=reference, label="context"
+            actor,
+            owner=owner,
+            reference=reference,
+            submission_key=host_submission_key(sub.surface, sub.host_object_id),
+            label="context",
         )
     old = (
         sub.context_object_id,
@@ -567,7 +585,11 @@ def apply_detached_metadata_change(
     attachment: Attachment | None = None
     if reference:
         attachment = _resolve_attachment_for_actor(
-            actor, owner=owner, reference=reference, label="metadata document"
+            actor,
+            owner=owner,
+            reference=reference,
+            submission_key=host_submission_key(sub.surface, sub.host_object_id),
+            label="metadata document",
         )
     old_identity = (
         sub.metadata_object_id,
@@ -961,11 +983,20 @@ def dispatch_verification(
         return _dispatch_detached_verification(sub)
 
     request_id = f"fhj15-{sub.pk}-{uuid.uuid4().hex[:12]}"
+    # The worker reads the bytes through a staged copy that keeps the suffix
+    # the host recorded, so the shared report can infer the carrier format. The
+    # store path never leaves the server.
+    staged_source = staged_attachment(
+        source_attachment,
+        expected_sha256=sub.source_sha256,
+        expected_size=sub.source_size_bytes,
+        label="source",
+    )
     try:
         req = build_request(
             surface=sub.surface,
             request_id=request_id,
-            source_path=source_attachment.path,
+            source_path=staged_source.name,
             source_object_id=sub.source_object_id,
             source_revision_id=sub.source_revision_id,
             source_media_type=sub.source_media_type or None,
@@ -1027,6 +1058,9 @@ def dispatch_verification(
         )
         sub.save()
         return sub
+    finally:
+        # The staged copy is temporary: the store path never leaves the server.
+        staged_source.close()
 
     # Record accepted worker result.
     FHVerificationRecord.objects.create(

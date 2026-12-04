@@ -67,6 +67,10 @@ except Exception:  # pragma: no cover
     )
 
 
+# The host identity the direct store calls in these tests use.
+KEY = "journal:test-submission"
+
+
 def actor(user_id: str = "u1") -> Actor:
     return Actor(
         user_id=user_id,
@@ -112,7 +116,7 @@ if HAS_DJANGO:
             )
 
         def test_traversal_reference_is_refused(self):
-            owner, _ref, _attachment = register_attachment(self.source, actor_id="u1")
+            owner, _ref, _attachment = register_attachment(self.source, actor_id="u1", host_object_id="boundary")
             for reference in (
                 "../../etc/passwd",
                 "..",
@@ -124,7 +128,7 @@ if HAS_DJANGO:
                     self._submission(owner=owner, reference=reference)
 
         def test_absolute_path_reference_is_refused(self):
-            owner, _ref, _attachment = register_attachment(self.source, actor_id="u1")
+            owner, _ref, _attachment = register_attachment(self.source, actor_id="u1", host_object_id="boundary")
             for reference in ("/etc/passwd", "/tmp/anything.fasta", "C:\\secret"):
                 with self.assertRaises(RouteServiceError):
                     self._submission(owner=owner, reference=reference)
@@ -141,16 +145,17 @@ if HAS_DJANGO:
                 owner=owner,
                 reference="linked.fhr.fa",
                 actor_id="u1",
+                submission_key=KEY,
                 upload_path=str(self.source),
                 filename=self.source.name,
             )
-            stored = Path(store.resolve(owner=owner, reference="linked.fhr.fa").path)
+            stored = Path(store.resolve(owner=owner, reference="linked.fhr.fa", submission_key=KEY).path)
             outside = self.td / "outside.fasta"
             outside.write_bytes(self.source.read_bytes())
             stored.unlink()
             os.symlink(outside, stored)
             with self.assertRaises(AttachmentRefused):
-                store.resolve(owner=owner, reference="linked.fhr.fa")
+                store.resolve(owner=owner, reference="linked.fhr.fa", submission_key=KEY)
             with self.assertRaises(RouteServiceError):
                 self._submission(owner=owner, reference="linked.fhr.fa")
 
@@ -161,6 +166,7 @@ if HAS_DJANGO:
                 owner=owner,
                 reference="inside.fhr.fa",
                 actor_id="u1",
+                submission_key=KEY,
                 upload_path=str(self.source),
                 filename=self.source.name,
             )
@@ -169,7 +175,7 @@ if HAS_DJANGO:
             namespace.rename(moved)
             os.symlink(moved, namespace)
             with self.assertRaises(AttachmentRefused):
-                store.resolve(owner=owner, reference="inside.fhr.fa")
+                store.resolve(owner=owner, reference="inside.fhr.fa", submission_key=KEY)
 
         def test_attachment_outside_the_store_root_is_not_readable(self):
             # A file that exists on the host filesystem but was never ingested
@@ -179,7 +185,7 @@ if HAS_DJANGO:
             store = get_attachment_store()
             owner = store.new_owner()
             with self.assertRaises(AttachmentNotFound):
-                store.resolve(owner=owner, reference="outside.fasta")
+                store.resolve(owner=owner, reference="outside.fasta", submission_key=KEY)
 
     @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
     class AttachmentAuthorizationTests(TestCase):
@@ -196,10 +202,16 @@ if HAS_DJANGO:
 
         def test_cross_submission_reference_is_refused(self):
             first_owner, first_ref, _a = register_attachment(
-                self.source, reference="first.fasta", actor_id="u1"
+                self.source,
+                reference="first.fasta",
+                actor_id="u1",
+                host_object_id="cross",
             )
             second_owner, second_ref, _b = register_attachment(
-                self.source, reference="second.fasta", actor_id="u1"
+                self.source,
+                reference="second.fasta",
+                actor_id="u1",
+                host_object_id="cross",
             )
             self.assertNotEqual(first_owner, second_owner)
             # The second submission may not point at the first namespace.
@@ -238,7 +250,9 @@ if HAS_DJANGO:
             self.assertEqual(sub.source_attachment_ref, second_ref)
 
         def test_attachment_of_another_account_is_refused(self):
-            owner, ref, _attachment = register_attachment(self.source, actor_id="u1")
+            owner, ref, _attachment = register_attachment(
+                self.source, actor_id="u1", host_object_id="other"
+            )
             # Another account may not attach the first account's file.
             with self.assertRaises(Exception):
                 create_submission(
@@ -258,7 +272,9 @@ if HAS_DJANGO:
                 )
 
         def test_manager_may_attach_another_accounts_attachment(self):
-            owner, ref, _attachment = register_attachment(self.source, actor_id="u1")
+            owner, ref, _attachment = register_attachment(
+                self.source, actor_id="u1", host_object_id="managed"
+            )
             sub = create_submission(
                 actor("editor"),
                 SubmissionInput(
@@ -289,7 +305,7 @@ if HAS_DJANGO:
             self.source = self.td / "assembly.fhr.fa"
             make_valid_fhr_fasta(self.source)
             self.owner, self.ref, self.attachment = register_attachment(
-                self.source, actor_id="u1"
+                self.source, actor_id="u1", host_object_id="replacement"
             )
             self.sub = create_submission(
                 actor(),
@@ -314,7 +330,9 @@ if HAS_DJANGO:
 
             replaced = self.td / "replaced.fhr.fa"
             make_valid_fhr_fasta(replaced, genome="Replacedus")
-            replace_attachment(self.owner, self.ref, replaced, actor_id="u1")
+            replace_attachment(
+                self.owner, self.ref, replaced, actor_id="u1", host_object_id="replacement"
+            )
 
             sub = dispatch_verification(self.sub.pk, actor=actor())
             self.assertEqual(sub.verification_status, STATUS_STALE)
@@ -325,12 +343,15 @@ if HAS_DJANGO:
         def test_replaced_attachment_is_refused_by_the_store(self):
             replaced = self.td / "replaced.fhr.fa"
             make_valid_fhr_fasta(replaced, genome="Replacedus")
-            replace_attachment(self.owner, self.ref, replaced, actor_id="u1")
+            replace_attachment(
+                self.owner, self.ref, replaced, actor_id="u1", host_object_id="replacement"
+            )
             store = get_attachment_store()
             with self.assertRaises(AttachmentIntegrityError):
                 store.resolve(
                     owner=self.owner,
                     reference=self.ref,
+                    submission_key="journal:replacement",
                     expected_sha256=self.sub.source_sha256,
                     expected_size_bytes=self.sub.source_size_bytes,
                 )
@@ -383,6 +404,7 @@ if HAS_DJANGO:
                 owner=owner,
                 reference="kept.fasta",
                 actor_id="u1",
+                submission_key=KEY,
                 upload_path=str(self.source),
                 filename=self.source.name,
             )
@@ -392,11 +414,14 @@ if HAS_DJANGO:
                         owner=owner,
                         reference=reference,
                         actor_id="u2",
+                        submission_key=KEY,
                         upload_path=str(self.source),
                         filename=self.source.name,
                     )
             # The namespace keeps its own registrations and their identity.
-            kept = self.store.resolve(owner=owner, reference="kept.fasta")
+            kept = self.store.resolve(
+                owner=owner, reference="kept.fasta", submission_key=KEY
+            )
             self.assertEqual(kept.registered_by, "u1")
             self.assertEqual(Path(kept.path).read_bytes(), self.source.read_bytes())
 
@@ -406,6 +431,7 @@ if HAS_DJANGO:
                 owner=owner,
                 reference="assembly.fasta",
                 actor_id="u1",
+                submission_key=KEY,
                 upload_path=str(self.source),
                 filename=self.source.name,
             )
@@ -418,9 +444,12 @@ if HAS_DJANGO:
                     actor_id="u2",
                     upload_path=str(other),
                     filename=other.name,
+                submission_key=KEY,
                 )
             # The first attachment still resolves to its own bytes.
-            resolved = self.store.resolve(owner=owner, reference="assembly.fasta")
+            resolved = self.store.resolve(
+                owner=owner, reference="assembly.fasta", submission_key=KEY
+            )
             self.assertEqual(resolved.sha256, first.sha256)
             self.assertEqual(Path(resolved.path).read_bytes(), self.source.read_bytes())
 
@@ -431,12 +460,15 @@ if HAS_DJANGO:
                     owner=owner,
                     reference="anonymous.fasta",
                     actor_id="",
+                    submission_key=KEY,
                     upload_path=str(self.source),
                     filename=self.source.name,
                 )
 
         def test_unreadable_attachment_reports_no_server_path(self):
-            owner, ref, attachment = register_attachment(self.source, actor_id="u1")
+            owner, ref, attachment = register_attachment(
+                self.source, actor_id="u1", host_object_id="unreadable"
+            )
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -465,7 +497,9 @@ if HAS_DJANGO:
                 self.assertNotIn(root, str(record.errors))
 
         def test_recorded_verification_result_carries_no_server_path(self):
-            owner, ref, _attachment = register_attachment(self.source, actor_id="u1")
+            owner, ref, _attachment = register_attachment(
+                self.source, actor_id="u1", host_object_id="recorded"
+            )
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -492,7 +526,10 @@ if HAS_DJANGO:
 
         def test_namespace_is_immutable_and_media_type_follows_the_store(self):
             owner, ref, _attachment = register_attachment(
-                self.source, actor_id="u1", media_type="text/plain"
+                self.source,
+                actor_id="u1",
+                media_type="text/plain",
+                host_object_id="namespace",
             )
             sub = create_submission(
                 actor(),
@@ -513,7 +550,11 @@ if HAS_DJANGO:
             replacement = self.td / "replacement.fasta"
             make_valid_fhr_fasta(replacement, genome="Replacedus")
             _owner2, ref2, _attachment2 = register_attachment(
-                replacement, owner=owner, actor_id="u1", media_type="application/x-fasta"
+                replacement,
+                owner=owner,
+                actor_id="u1",
+                media_type="application/x-fasta",
+                host_object_id="namespace",
             )
             sub = apply_source_change(
                 sub.pk,
@@ -528,6 +569,141 @@ if HAS_DJANGO:
             self.assertEqual(sub.source_media_type, "application/x-fasta")
 
     @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
+    class LegacyAttachmentMigrationTests(TestCase):
+        """A row whose path locator is dropped must not keep its evidence."""
+
+        def test_the_migration_invalidates_the_evidence_of_a_legacy_row(self):
+            import importlib
+
+            from fair_bioheaders_janeway.routes.models import RouteSubmission
+
+            module = importlib.import_module(
+                "fair_bioheaders_janeway.routes.migrations.0003_attachment_boundary"
+            )
+            sub = RouteSubmission.objects.create(
+                route=ROUTE_FORM,
+                metadata_source=METADATA_EMBEDDED,
+                connection_mode=CONNECTION_LOCAL,
+                surface="journal",
+                host_object_id="legacy",
+                host_revision_id="rev-1",
+                verification_status=STATUS_PASS,
+                verification_detail="worker overall=pass",
+                approval_status=STATUS_PASS,
+                optional_verified_badge_allowed=True,
+                optional_verified_badge_status=STATUS_PASS,
+                table_status="demo_available",
+                download_status="demo_available",
+            )
+
+            class _Rows:
+                def __iter__(self):
+                    return iter([sub])
+
+            class _Manager:
+                def filter(self, *args, **kwargs):
+                    return _Rows()
+
+            class _Model:
+                objects = _Manager()
+
+            class _Apps:
+                def get_model(self, app_label, model_name):
+                    return _Model
+
+            module.invalidate_legacy_attachments(_Apps(), None)
+            sub.refresh_from_db()
+            self.assertEqual(sub.verification_status, STATUS_INVALIDATED)
+            self.assertEqual(sub.approval_status, STATUS_INVALIDATED)
+            self.assertEqual(sub.optional_verified_badge_status, STATUS_INVALIDATED)
+            self.assertEqual(sub.table_status, "invalidated")
+            self.assertEqual(sub.download_status, "invalidated")
+            self.assertIn("attachment locator", sub.verification_detail)
+
+    @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
+    class AttachmentSubmissionBindingTests(TestCase):
+        """A namespace belongs to one host submission."""
+
+        def setUp(self):
+            import tempfile
+            import shutil
+
+            self.td = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: shutil.rmtree(self.td, ignore_errors=True))
+            self.source = self.td / "assembly.fhr.fa"
+            make_valid_fhr_fasta(self.source)
+
+        def test_another_submission_cannot_use_the_namespace(self):
+            owner, ref, _attachment = register_attachment(
+                self.source, actor_id="u1", host_object_id="mine"
+            )
+            # The same namespace and reference, a different host submission.
+            with self.assertRaises(RouteServiceError):
+                create_submission(
+                    actor(),
+                    SubmissionInput(
+                        route=ROUTE_FORM,
+                        surface="journal",
+                        host_object_id="someone-else",
+                        host_revision_id="rev-1",
+                        metadata_source=METADATA_EMBEDDED,
+                        connection_mode=CONNECTION_LOCAL,
+                        attachment_owner=owner,
+                        source_attachment_ref=ref,
+                        source_object_id="file",
+                        source_revision_id="fr1",
+                    ),
+                )
+
+        def test_the_same_submission_can_use_the_namespace(self):
+            owner, ref, _attachment = register_attachment(
+                self.source, actor_id="u1", host_object_id="mine"
+            )
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="mine",
+                    host_revision_id="rev-1",
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                ),
+            )
+            self.assertEqual(sub.source_attachment_ref, ref)
+
+        def test_extensionless_reference_still_verifies(self):
+            # The shared report infers the carrier format from the file suffix,
+            # so the worker receives a staged copy with the host-recorded suffix.
+            owner, ref, _attachment = register_attachment(
+                self.source,
+                reference="8f14e45fceea167a5a36dedd4bea2543",
+                actor_id="u1",
+                host_object_id="mine",
+            )
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="mine",
+                    host_revision_id="rev-1",
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                ),
+            )
+            sub = dispatch_verification(sub.pk, actor=actor())
+            self.assertEqual(sub.verification_status, STATUS_PASS)
+
+    @override_settings(FHJ_ENABLE_FORM_ROUTE=True)
     class AttachmentPathDisclosureTests(TestCase):
         """No server path may reach the page, an error message or the record."""
 
@@ -540,7 +716,7 @@ if HAS_DJANGO:
             self.source = self.td / "assembly.fhr.fa"
             make_valid_fhr_fasta(self.source)
             self.owner, self.ref, self.attachment = register_attachment(
-                self.source, actor_id="u1"
+                self.source, actor_id="u1", host_object_id="disclosure"
             )
 
         def test_rendered_page_discloses_no_server_path(self):
@@ -607,10 +783,13 @@ if HAS_DJANGO:
                 owner=owner,
                 reference="exact.fasta",
                 actor_id="u1",
+                submission_key=KEY,
                 upload_path=str(source),
                 filename=source.name,
             )
-            resolved = store.resolve(owner=owner, reference="exact.fasta")
+            resolved = store.resolve(
+                owner=owner, reference="exact.fasta", submission_key=KEY
+            )
             self.assertEqual(Path(resolved.path).read_bytes(), source.read_bytes())
             self.assertEqual(resolved.sha256, attachment.sha256)
             self.assertEqual(resolved.size_bytes, attachment.size_bytes)
@@ -620,4 +799,4 @@ if HAS_DJANGO:
             store = get_attachment_store()
             owner = store.new_owner()
             with self.assertRaises(AttachmentNotFound):
-                store.resolve(owner=owner, reference="never-registered.fasta")
+                store.resolve(owner=owner, reference="never-registered.fasta", submission_key=KEY)
