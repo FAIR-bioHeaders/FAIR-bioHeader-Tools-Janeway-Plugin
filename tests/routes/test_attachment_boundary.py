@@ -578,7 +578,7 @@ if HAS_DJANGO:
             from fair_bioheaders_janeway.routes.models import RouteSubmission
 
             module = importlib.import_module(
-                "fair_bioheaders_janeway.routes.migrations.0003_attachment_boundary"
+                "fair_bioheaders_janeway.routes.migrations.0004_attachment_boundary"
             )
             sub = RouteSubmission.objects.create(
                 route=ROUTE_FORM,
@@ -596,12 +596,16 @@ if HAS_DJANGO:
                 download_status="demo_available",
             )
 
+            captured = {}
+
             class _Rows:
                 def __iter__(self):
                     return iter([sub])
 
             class _Manager:
                 def filter(self, *args, **kwargs):
+                    captured["args"] = args
+                    captured["kwargs"] = kwargs
                     return _Rows()
 
             class _Model:
@@ -613,7 +617,12 @@ if HAS_DJANGO:
 
             module.invalidate_legacy_attachments(_Apps(), None)
             sub.refresh_from_db()
+            # The migration selects the rows that lose their locator.
+            self.assertTrue(captured["args"])
+            self.assertIn("metadata_path", str(captured["args"]))
+            self.assertIn("context_path", str(captured["args"]))
             self.assertEqual(sub.verification_status, STATUS_INVALIDATED)
+            self.assertTrue(sub.attached_file_failure)
             self.assertEqual(sub.approval_status, STATUS_INVALIDATED)
             self.assertEqual(sub.optional_verified_badge_status, STATUS_INVALIDATED)
             self.assertEqual(sub.table_status, "invalidated")

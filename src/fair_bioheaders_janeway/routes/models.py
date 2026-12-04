@@ -48,12 +48,15 @@ class RouteSubmission(models.Model):
     attachment_owner = models.CharField(max_length=64, blank=True, default="")
 
     # Source file identity (host-owned attachment or captured external bytes).
-    # Only a storage reference is stored; the path is resolved server-side.
+    # A local connected file is addressed by a storage reference; the path is
+    # resolved server-side. source_path holds only the host-managed capture
+    # locator of an externally selected file (#16); no submission value sets it.
     source_object_id = models.CharField(max_length=255, blank=True, default="")
     source_revision_id = models.CharField(max_length=255, blank=True, default="")
     source_sha256 = models.CharField(max_length=64, blank=True, default="")
     source_size_bytes = models.BigIntegerField(null=True, blank=True)
     source_attachment_ref = models.TextField(blank=True, default="")
+    source_path = models.TextField(blank=True, default="")
     source_media_type = models.CharField(max_length=255, blank=True, default="")
 
     # Optional context/header identity
@@ -77,6 +80,21 @@ class RouteSubmission(models.Model):
     external_reference = models.TextField(blank=True, default="")
     external_selection_status = models.CharField(max_length=32, blank=True, default="")  # pending_dependency/unsupported/selected
     external_selection_detail = models.TextField(blank=True, default="")
+
+    # #16 exact external selection identity (bounded local-fixture slice).
+    # "selected" (identity recorded), "downloaded" (fixture bytes captured) and
+    # "byte-verified" (observed digest equals repository-recorded digest) are
+    # distinct states; none of them is FH schema verification.
+    external_record_id = models.CharField(max_length=255, blank=True, default="")
+    external_record_version = models.CharField(max_length=255, blank=True, default="")
+    external_file_name = models.CharField(max_length=255, blank=True, default="")
+    external_file_sha256 = models.CharField(max_length=64, blank=True, default="")
+    external_file_size_bytes = models.BigIntegerField(null=True, blank=True)
+    external_observed_sha256 = models.CharField(max_length=64, blank=True, default="")
+    external_observed_size_bytes = models.BigIntegerField(null=True, blank=True)
+    external_download_status = models.CharField(max_length=32, blank=True, default="pending")
+    external_byte_verification_status = models.CharField(max_length=32, blank=True, default="not-run")
+    external_selection_evidence = models.JSONField(null=True, blank=True)
 
     # Approved metadata payload (plugin-owned). For a form route this holds the
     # form-generated values; for a supplied route without a detached metadata

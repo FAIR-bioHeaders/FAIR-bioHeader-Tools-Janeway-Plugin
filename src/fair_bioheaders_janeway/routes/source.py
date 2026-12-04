@@ -109,6 +109,18 @@ def source_snapshot(submission):
     )
 
 
+def _carrier_suffix(filename: str) -> str:
+    """The suffixes of a recorded file name, so the format stays inferable.
+
+    The shared report infers the carrier format from the file suffix, so a
+    compressed carrier keeps every suffix it was recorded with.
+    """
+    suffixes = "".join(Path(filename).suffixes)
+    if len(suffixes) > 32 or "/" in suffixes or "\\" in suffixes:
+        return ""
+    return suffixes
+
+
 def staged_attachment(
     attachment,
     *,
@@ -122,12 +134,29 @@ def staged_attachment(
     staged copy keeps the suffix the host recorded when it ingested the
     attachment. The store path itself never leaves the server.
     """
-    suffix = Path(attachment.filename).suffix
-    if len(suffix) > 16 or "/" in suffix or "\\" in suffix:
-        suffix = ""
+    suffix = _carrier_suffix(attachment.filename)
     staged = tempfile.NamedTemporaryFile(prefix="fhj-attachment-", suffix=suffix)
     try:
         with _snapshot(attachment.path, expected_sha256, expected_size, label) as snapshot:
+            staged.write(snapshot.read())
+        staged.flush()
+        staged.seek(0)
+    except Exception:
+        staged.close()
+        raise
+    return staged
+
+
+def staged_capture(path: str, *, filename: str, expected_sha256: str, expected_size: int):
+    """Stage host-managed captured bytes under the recorded file name.
+
+    The externally selected file keeps the suffix the repository recorded, so
+    the shared report can infer the carrier format from the staged copy.
+    """
+    suffix = _carrier_suffix(filename)
+    staged = tempfile.NamedTemporaryFile(prefix="fhj-capture-", suffix=suffix)
+    try:
+        with _snapshot(path, expected_sha256, expected_size, "external capture") as snapshot:
             staged.write(snapshot.read())
         staged.flush()
         staged.seek(0)

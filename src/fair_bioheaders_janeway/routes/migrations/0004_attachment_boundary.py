@@ -6,16 +6,16 @@ from django.db import migrations, models
 def invalidate_legacy_attachments(apps, schema_editor):
     """Invalidate the evidence bound to a path that this migration drops.
 
-    A legacy row addressed its attachment by filesystem path. The boundary
-    replaces that locator with a host attachment reference, so the attachment
-    cannot be re-bound by the migration itself. The verification, approval,
-    table/download and badge evidence of such a row therefore cannot be
-    preserved and is invalidated instead of being kept next to an unreadable
-    attachment.
+    A legacy row addressed its metadata document or context file by filesystem
+    path. The boundary replaces those locators with host attachment
+    references, so they cannot be re-bound by the migration itself. The
+    verification, approval, table/download and badge evidence of such a row
+    therefore cannot be preserved and is invalidated instead of being kept next
+    to an unreadable attachment.
     """
     RouteSubmission = apps.get_model("fhj_routes", "RouteSubmission")
     legacy = RouteSubmission.objects.filter(
-        models.Q(source_path__gt="") | models.Q(metadata_path__gt="") | models.Q(context_path__gt="")
+        models.Q(metadata_path__gt="") | models.Q(context_path__gt="")
     )
     for submission in legacy:
         submission.verification_status = "invalidated"
@@ -26,6 +26,10 @@ def invalidate_legacy_attachments(apps, schema_editor):
         submission.approval_status = "invalidated"
         submission.approval_detail = "invalidated: the attachment locator was removed"
         submission.optional_verified_badge_status = "invalidated"
+        if submission.connection_mode in {"local", "external"}:
+            # The connected source is gone with its locator: the required
+            # check stays failed until the attachment is re-ingested.
+            submission.attached_file_failure = True
         submission.table_status = "invalidated"
         submission.table_detail = "invalidated: the attachment locator was removed"
         submission.download_status = "invalidated"
@@ -34,14 +38,19 @@ def invalidate_legacy_attachments(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
-    """Replace author-supplied paths with host-owned attachment references.
+    """Add host-owned attachment references beside the legacy path columns.
 
-    The path columns are removed: a submission value can no longer name a
-    filesystem location. The store resolves a reference server-side.
+    A submission value can no longer name a filesystem location: the connected
+    file, the detached metadata document and the context file are addressed by
+    a storage reference that the host store resolves server-side. The legacy
+    ``source_path`` column stays for the host-managed capture locator of an
+    externally selected file (the #16 slice); the local connected-file route
+    never uses it, and the evidence of a row whose locator is dropped is
+    invalidated rather than kept.
     """
 
     dependencies = [
-        ("fhj_routes", "0002_detached_metadata_identity"),
+        ("fhj_routes", "0003_external_selection_identity"),
     ]
 
     operations = [
@@ -65,10 +74,6 @@ class Migration(migrations.Migration):
             model_name="routesubmission",
             name="metadata_attachment_ref",
             field=models.TextField(blank=True, default=""),
-        ),
-        migrations.RemoveField(
-            model_name="routesubmission",
-            name="source_path",
         ),
         migrations.RemoveField(
             model_name="routesubmission",
