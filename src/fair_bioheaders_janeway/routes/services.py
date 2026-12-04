@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tempfile
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from django.conf import settings
 from django.db import transaction
 
 from fair_bioheaders_janeway.adapter import build_request, evaluate_run, run_worker_subprocess
@@ -44,6 +46,7 @@ from .models import FHVerificationRecord, RouteSubmission
 from .permissions import Actor, require_perm, require_route_submit_permission, PERM_MANAGE_VERIFICATION
 from .settings import get_route_capabilities, require_route_enabled
 from .source import SourceUnavailable, metadata_snapshot, source_snapshot
+from . import external
 from . import records
 
 # Contract version of the detached metadata-document check. It is a plugin-local
@@ -452,6 +455,208 @@ def apply_route_disabled(submission_id: int, *, actor: Actor, route: str) -> Rou
     return sub
 
 
+@transaction.atomic
+def select_external_file(
+    submission_id: int,
+    *,
+    actor: Actor,
+    fixture_root: str,
+    selected_file: str | None = None,
+    selected_version: str | None = None,
+    selected_member: str | None = None,
+    capture_dir: str | None = None,
+) -> RouteSubmission:
+    """#16 bounded slice: identify an exact external resource from local fixtures.
+
+    Resolution of a DOI/INSDC identifier is NOT verification. This records the
+    selected record/version/file identity, captures the deterministic fixture
+    bytes ("downloaded"), and compares observed bytes with the repository-
+    recorded identity ("byte-verified") as three distinct states. FH schema
+    verification stays in the shared worker path (dispatch_verification).
+
+    No network access, no URL downloader, no live-provider compatibility.
+    Disabling the route prevents new selection without hiding existing records.
+    """
+    require_perm(actor, PERM_MANAGE_VERIFICATION)
+    sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
+    if sub.connection_mode != CONNECTION_EXTERNAL:
+        raise RouteServiceError("external selection requires an external connection")
+    # New use is gated by the route capability; existing records are preserved.
+    require_route_enabled(sub.route)
+
+    old_identity = (
+        sub.external_record_id, sub.external_record_version,
+        sub.external_file_name, sub.external_file_sha256,
+    )
+    had_selection = any(old_identity)
+
+    try:
+        identifier = external.parse_identifier(sub.external_reference)
+        repository = external.FixtureRepository(fixture_root)
+        record = repository.resolve(identifier)
+        selected = external.select_file(
+            record, identifier,
+            selected_file=selected_file,
+            selected_version=selected_version,
+            selected_member=selected_member,
+        )
+    except external.ExternalSelectionError as exc:
+        if had_selection:
+            _apply_invalidation(sub, reason=f"external re-selection failed: {exc.kind}")
+        unsupported = exc.kind in {
+            external.KIND_UNSUPPORTED_PROVIDER, external.KIND_UNSUPPORTED_ARCHIVE_MEMBER,
+        }
+        sub.external_selection_status = "unsupported" if unsupported else "error"
+        sub.external_selection_detail = f"{exc.kind}: {exc.detail}"
+        sub.external_download_status = "unsupported" if unsupported else "error"
+        sub.external_byte_verification_status = STATUS_NOT_RUN
+        sub.verification_status = STATUS_UNSUPPORTED if unsupported else STATUS_ERROR
+        sub.verification_detail = f"external selection failed: {exc.kind}: {exc.detail}"
+        sub.attached_file_failure = True
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: exact external selection not established"
+        sub.optional_verified_badge_status = STATUS_INVALIDATED
+        sub.external_selection_evidence = {
+            "provider": external.PROVIDER_LOCAL_FIXTURE,
+            "identifier_raw": sub.external_reference,
+            "state": "selection_failed",
+            "error_kind": exc.kind,
+            "error_detail": exc.detail,
+        }
+        _set_dependency_placeholders(sub, reason=f"external selection failed: {exc.kind}")
+        sub.save()
+        return sub
+
+    limit = int(getattr(settings, "FHJ_EXTERNAL_MAX_SOURCE_BYTES", 64 * 1024 * 1024))
+    capture_root = capture_dir or getattr(settings, "FHJ_EXTERNAL_CAPTURE_DIR", None) or os.path.join(
+        tempfile.gettempdir(), "fhj-external-captures"
+    )
+    try:
+        capture_path, observed_sha, observed_size = external.capture_fixture_bytes(
+            fixture_root, selected, capture_root, limit_bytes=limit
+        )
+    except external.ExternalSelectionError as exc:
+        if had_selection:
+            _apply_invalidation(sub, reason=f"external capture failed: {exc.kind}")
+        sub.external_selection_status = "error"
+        sub.external_selection_detail = f"{exc.kind}: {exc.detail}"
+        sub.external_download_status = "error"
+        sub.external_byte_verification_status = STATUS_NOT_RUN
+        sub.verification_status = STATUS_ERROR
+        sub.verification_detail = f"external capture failed: {exc.kind}: {exc.detail}"
+        sub.attached_file_failure = True
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: external bytes not captured"
+        sub.optional_verified_badge_status = STATUS_INVALIDATED
+        _set_dependency_placeholders(sub, reason=f"external capture failed: {exc.kind}")
+        sub.save()
+        return sub
+
+    new_identity = (selected.record_id, selected.version, selected.file_name, selected.sha256)
+    if had_selection and old_identity != new_identity:
+        # A changed selection invalidates prior approval/verification evidence.
+        _apply_invalidation(sub, reason="external selection changed")
+
+    matches = external.byte_identity_matches(selected, observed_sha, observed_size)
+
+    # Selection identity (repository-recorded) and observed identity stay separate.
+    sub.external_record_id = selected.record_id
+    sub.external_record_version = selected.version
+    sub.external_file_name = selected.file_name
+    sub.external_file_sha256 = selected.sha256
+    sub.external_file_size_bytes = selected.size_bytes
+    sub.external_observed_sha256 = observed_sha
+    sub.external_observed_size_bytes = observed_size
+    sub.external_selection_status = "selected"
+    sub.external_selection_detail = (
+        f"exact selection: {selected.record_id} version {selected.version} file {selected.file_name}"
+    )
+    sub.external_download_status = "downloaded"
+    sub.external_byte_verification_status = STATUS_PASS if matches else STATUS_FAIL
+
+    # Captured external bytes populate the shared capture identity fields so the
+    # existing revision-bound worker dispatch can verify them without duplicating
+    # verification logic. Host-controlled local attachment storage is untouched.
+    sub.source_object_id = f"{selected.record_id}/{selected.file_name}"
+    sub.source_revision_id = f"{selected.record_id}:{selected.version}"
+    sub.source_sha256 = observed_sha
+    sub.source_size_bytes = observed_size
+    sub.source_path = capture_path
+    sub.source_media_type = selected.media_type
+
+    if matches:
+        sub.attached_file_failure = False
+        sub.verification_status = STATUS_PENDING
+        sub.verification_detail = (
+            "external fixture bytes captured and byte-identity verified; "
+            "FH verification dispatch required (byte-verified is not FH-verified)"
+        )
+        sub.approval_status = STATUS_PENDING
+        sub.approval_detail = "blocked until verification dispatch passes; publication approval separate"
+    else:
+        sub.attached_file_failure = True
+        sub.verification_status = STATUS_FAIL
+        sub.verification_detail = (
+            "observed external bytes do not match the repository-recorded identity; fail-closed"
+        )
+        sub.approval_status = STATUS_FAIL
+        sub.approval_detail = "blocked: external byte identity mismatch"
+    sub.optional_verified_badge_status = STATUS_INVALIDATED
+    sub.external_selection_evidence = {
+        "provider": external.PROVIDER_LOCAL_FIXTURE,
+        "identifier_raw": selected.identifier_raw,
+        "identifier_kind": selected.identifier_kind,
+        "record_id": selected.record_id,
+        "version": selected.version,
+        "file_name": selected.file_name,
+        "recorded_sha256": selected.sha256,
+        "recorded_size_bytes": selected.size_bytes,
+        "observed_sha256": observed_sha,
+        "observed_size_bytes": observed_size,
+        "is_archive": selected.is_archive,
+        "capture_path": capture_path,
+        "states": {
+            "selected": True,
+            "downloaded": True,
+            "byte_verified": matches,
+        },
+        "selection_params": {
+            "selected_file": selected_file,
+            "selected_version": selected_version,
+            "selected_member": selected_member,
+        },
+        "note": "deterministic local fixture capture; no live provider contacted",
+    }
+    _set_dependency_placeholders(sub, reason=None if matches else "external byte identity mismatch")
+    sub.save()
+    return sub
+
+
+@transaction.atomic
+def apply_host_revision_change(
+    submission_id: int,
+    *,
+    actor: Actor,
+    new_host_revision_id: str,
+    reason: str = "host revision changed",
+) -> RouteSubmission:
+    """Preserve the exact external selection across a submission revision.
+
+    The selection identity persists; prior approval/verification evidence is
+    invalidated because verification results are revision-scoped. Re-dispatch
+    is required before any pass can be claimed again.
+    """
+    require_perm(actor, PERM_MANAGE_VERIFICATION)
+    sub = RouteSubmission.objects.select_for_update().get(pk=submission_id)
+    if not new_host_revision_id:
+        raise RouteServiceError("new host revision identity is required")
+    if sub.host_revision_id == new_host_revision_id:
+        return sub
+    sub.host_revision_id = new_host_revision_id
+    _apply_invalidation(sub, reason=f"{reason}; selection preserved, verification must be re-dispatched")
+    return sub
+
+
 def _layer(name: str, status: str, detail: str) -> dict[str, Any]:
     return {"name": name, "status": status, "detail": detail, "diagnostics": {}}
 
@@ -648,12 +853,49 @@ def dispatch_verification(
         return sub
 
     if sub.connection_mode == CONNECTION_EXTERNAL:
-        sub.verification_status = STATUS_UNSUPPORTED
-        sub.verification_detail = "pending_dependency:#16 exact external file selection/verification required"
-        sub.save()
-        return sub
-
-    if sub.connection_mode != CONNECTION_LOCAL:
+        # #16 bounded local-fixture selection slice: an external submission must
+        # have an exact selected identity AND passing byte-identity verification
+        # before the shared worker path may run on the captured bytes.
+        if sub.external_selection_status != "selected":
+            sub.verification_status = STATUS_UNSUPPORTED
+            sub.verification_detail = (
+                "pending_dependency:#16 exact external file selection required"
+                if sub.external_selection_status in {"", "pending_dependency"}
+                else f"external selection not established: {sub.external_selection_status}; {sub.external_selection_detail}"
+            )
+            sub.save()
+            return sub
+        if sub.external_byte_verification_status != STATUS_PASS:
+            sub.attached_file_failure = True
+            sub.verification_status = STATUS_FAIL
+            sub.verification_detail = (
+                "external capture is not byte-verified against the repository-recorded identity; fail-closed"
+            )
+            sub.approval_status = STATUS_FAIL
+            sub.approval_detail = "blocked: external bytes not verified against repository identity"
+            sub.optional_verified_badge_status = STATUS_INVALIDATED
+            _set_dependency_placeholders(sub, reason="external byte verification not passing")
+            sub.save()
+            return sub
+        if sub.metadata_source == METADATA_SUPPLIED and sub.metadata_path:
+            # The detached-correspondence path snapshots the LOCAL attached file
+            # through host-controlled storage; generalizing it to external
+            # captures is outside this bounded slice. Honest unsupported state.
+            sub.verification_status = STATUS_UNSUPPORTED
+            sub.verification_detail = (
+                "detached-metadata correspondence for external captures is outside this bounded slice; "
+                "byte-identity is recorded, the FH correspondence check remains pending"
+            )
+            sub.approval_status = STATUS_FAIL
+            sub.approval_detail = "blocked: external detached-metadata correspondence not implemented"
+            sub.optional_verified_badge_status = STATUS_INVALIDATED
+            _set_dependency_placeholders(sub, reason="external detached correspondence unsupported")
+            sub.save()
+            return sub
+        # Byte-verified capture: fall through to the SAME revision-bound worker
+        # dispatch used for local files, operating on the captured external
+        # identity stored in source_* (no duplicated verification logic).
+    elif sub.connection_mode != CONNECTION_LOCAL:
         raise RouteServiceError(f"unsupported connection mode: {sub.connection_mode}")
 
     if not sub.source_path or not sub.source_object_id or not sub.source_revision_id:
@@ -874,6 +1116,12 @@ def publication_blockers(submission: RouteSubmission) -> list[str]:
         blockers.append("attached_file_failure")
     if submission.connection_mode == CONNECTION_EXTERNAL and submission.external_selection_status != "selected":
         blockers.append("external_selection_pending:#16")
+    if (
+        submission.connection_mode == CONNECTION_EXTERNAL
+        and submission.external_selection_status == "selected"
+        and submission.external_byte_verification_status != STATUS_PASS
+    ):
+        blockers.append("external_byte_verification_not_pass:#16")
     # Required checks gate publication even for form-generated metadata.
     if submission.metadata_source == METADATA_GENERATED and submission.optional_verified_badge_allowed:
         blockers.append("badge_policy_violation")
