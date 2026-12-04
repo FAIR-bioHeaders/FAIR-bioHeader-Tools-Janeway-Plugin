@@ -2,13 +2,17 @@
 
 Janeway integration for verified FAIR-bioHeaders (FH*) metadata tables in genomic data-note papers.
 
-**Status: planning scaffold plus a bounded local verification-worker slice.** This repository is not an installable Janeway plugin, has no supported production runtime matrix, and has no deployment. The New Prairie Press journal and deployment are prospective; publisher requirements and agreement remain to be confirmed.
+**Status: planning scaffold plus bounded local verification-worker and route-integration slices.** This repository is not an installable Janeway plugin, has no supported production runtime matrix, and has no deployment. The New Prairie Press journal and deployment are prospective; publisher requirements and agreement remain to be confirmed.
+
+**User-facing guide:** [docs/ARTICLE-EXPERIENCE.md](docs/ARTICLE-EXPERIENCE.md) describes the intended article experience for authors, editors and prospective installers — the always-present metadata table and its download, metadata-only submissions, file display, the “(verified)” link, exact external-file verification, independently enabled routes, and the integration/distribution path — with explicit labels for what exists today, what is intended, and what still requires qualification.
 
 The bounded worker slice (Refs [#2](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/2), [#8](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/8)) provides a versioned request/result contract, bounded subprocess adapter, and installed Tools-Python/Rust-engine-backed FHR schema/integrity checks for local validation. It does **not** implement publication hooks, approval UI, DOI registration, complete-article insertion, or production storage adapters. See [docs/worker-slice.md](docs/worker-slice.md).
 
+The bounded route-integration slice (Refs [#15](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/15)) adds independently enabled form/reference/hybrid route settings with server-side enforcement and permissions, provenance normalization, the form-generated no-verified-badge rule, metadata-only distinction, invalidation and fail-closed route-disable behavior for local validation. External file selection (#16) and table/download (#17) remain honest pending dependencies. See [docs/route-integration-slice.md](docs/route-integration-slice.md).
+
 ## Intended workflow
 
-An author submits a manuscript with an FH* data file. The plugin preserves the original revision, calls the family toolkit to validate metadata and verify file integrity, and presents a generated table and report for author/editor review. Approved outputs feed JATS XML tables, the tested HTML/microdata rendering and compatible DOI registration metadata.
+An author submits a manuscript with an FH* data file. The plugin preserves the original revision, calls the family toolkit to validate metadata and verify file integrity, and presents a generated table and report for author/editor review. Approved outputs feed JATS XML tables, the tested HTML/microdata rendering and compatible DOI registration metadata. The user-facing description of this experience, with current-state labels, is in [docs/ARTICLE-EXPERIENCE.md](docs/ARTICLE-EXPERIENCE.md).
 
 Replacing a source file or editing publication context invalidates its earlier verification/table approval. Corrections create new revisions; the plugin must not silently edit submitted headers or checksums.
 
