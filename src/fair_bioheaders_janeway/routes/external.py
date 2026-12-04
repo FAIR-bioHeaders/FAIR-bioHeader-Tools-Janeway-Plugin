@@ -288,17 +288,26 @@ def capture_fixture_bytes(
         # Preserve the original extension(s) so shared format classification of
         # the captured bytes keeps working; mkstemp guarantees an exclusive path.
         suffix = "".join(Path(selected.file_name).suffixes) or ".capture"
-        fd, dest_name = tempfile.mkstemp(prefix=f"{prefix}_", suffix=suffix, dir=str(dest_dir))
-        dest_path = Path(dest_name)
-        with open(source, "rb") as src, os.fdopen(fd, "wb") as out:
-            for chunk in iter(lambda: src.read(1024 * 1024), b""):
-                size += len(chunk)
-                if size > limit_bytes:
-                    raise ExternalSelectionError(
-                        KIND_CAPTURE_LIMIT, f"selected fixture file exceeds the capture limit ({limit_bytes} bytes)"
-                    )
-                digest.update(chunk)
-                out.write(chunk)
+        # Open the source first: if it cannot be opened, no temp file is
+        # allocated; if allocation succeeds, the fd is closed on any failure
+        # before os.fdopen takes ownership (no fd leak on the error path).
+        with open(source, "rb") as src:
+            fd, dest_name = tempfile.mkstemp(prefix=f"{prefix}_", suffix=suffix, dir=str(dest_dir))
+            dest_path = Path(dest_name)
+            try:
+                out = os.fdopen(fd, "wb")
+            except OSError:
+                os.close(fd)
+                raise
+            with out:
+                for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                    size += len(chunk)
+                    if size > limit_bytes:
+                        raise ExternalSelectionError(
+                            KIND_CAPTURE_LIMIT, f"selected fixture file exceeds the capture limit ({limit_bytes} bytes)"
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
     except ExternalSelectionError:
         if dest_path is not None:
             dest_path.unlink(missing_ok=True)
