@@ -13,7 +13,7 @@ authors = [{name = "FAIR-bioHeaders contributors"}]
 dependencies = [
   # PyPI fair-bioheaders==0.14.0 lacks bioheaders.npp_report/_engine required by
   # this slice. Pin the merged Tools-Python commit until a compatible PyPI release.
-  "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@4b877f29222881862e7c653d8c80cb24c430cf3a",
+  "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@598d3a90e993ba9253ac7744524a04b970110f55",
   # Table-derived YAML/JSON export requires the shared Rust `microdata_export`
   # binding (Tools #276); no silent fallback to the legacy Python parser.
   # NOTE: no published `fair-bioheaders-tools` release contains `microdata_export`
