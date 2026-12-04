@@ -63,3 +63,8 @@ BLOCKING_STATUSES = {
 # #16/#17 dependency states
 DEPENDENCY_PENDING = "pending_dependency"
 DEPENDENCY_UNSUPPORTED = "unsupported"
+
+# The bounded local slice renders the metadata table and its table-derived
+# download. The #17 production integration (Janeway rendering, JATS handling,
+# release) is still open, so this state is not a production-ready claim.
+STATUS_DEMO_AVAILABLE = "demo_available"

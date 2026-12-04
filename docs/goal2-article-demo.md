@@ -7,14 +7,30 @@ official plugin submission, and not #16/#17 complete.
 ## What it demonstrates
 
 - Always-present metadata table rendered as HTML microdata via the Tools-Python
-  adapter (`bioheaders.fhr`).
-- Downloadable metadata export (YAML/JSON) generated from approved metadata
-  values through a Tools-Python microdata round trip (not scraped visible text).
-  Metadata-only exports are labeled as metadata exports, not file-bound FH*
-  headers.
-- Supplementary file links when data are connected.
+  adapter (`bioheaders.fhr`), with labelled field/value rows, a caption and
+  accessible headers. The shared microdata stays inside the table cells, so
+  the table itself is the machine-readable representation and the shared parser
+  reads the rendered table back to the same approved values.
+- The approved values are read from the revision they were approved in: an
+  embedded header is read from an identity-checked snapshot of the connected
+  carrier, a detached document from an identity-checked snapshot of that
+  document. A stored payload never replaces an embedded header, and a supplied
+  payload that contradicts the connected carrier is disclosed, not displayed.
+- Downloadable metadata export (YAML/JSON) generated from the rendered table's
+  machine-readable microdata (a shared round trip), not scraped visible text.
+  A file-bound FH* header download is offered when a file is connected; a
+  metadata-only submission has no file-bound header and says so.
+- Supplementary file links when data are connected. The connected file is
+  served through the plugin's permission-checked HTTP endpoint; no local
+  filesystem path and no `file://` URL appears in the page.
 - Muted `(verified)` link shown only after byte-level verification PASS for a
   connected file; metadata-only submissions show no data-verification badge.
+- The verification report shows the **current** submission status and the
+  **recorded** outcome separately, labelled as a historical snapshot, with the
+  recorded request identity, time and tool provenance.
+- The article preview is disabled unless the host enables it
+  (`FHJ_ENABLE_ARTICLE_DEMO`), and every request needs an authenticated account
+  with the evidence-viewing permission, globally and for the object.
 - Route switches prevent new submissions through disabled routes while existing
   article content remains renderable (local demo view/render path).
 - External references remain pending #16 exact file/version selection and byte
@@ -23,12 +39,21 @@ official plugin submission, and not #16/#17 complete.
 ## Scenarios
 
 1. **Metadata-only submission** (`form`, `connection=none`, generated metadata):
-   metadata table + metadata download, no data-verification badge.
-2. **Separate metadata and data** (`form`, `connection=local`, supplied metadata):
-   both metadata and connected data file displayed; before verification no
-   `(verified)` link; after byte-level verification PASS a muted `(verified)` link appears.
+   metadata table + metadata download, no data-verification badge, no
+   file-bound header.
+2. **Separate metadata and data** (`form`, `connection=local`, supplied
+   metadata): the detached FH* metadata document and the connected data file
+   are displayed as separate artifacts. Before verification there is no
+   `(verified)` link; the muted `(verified)` link appears only after the
+   detached check passes. That check establishes the correspondence between the
+   supplied document and the connected bytes: the document must be schema valid
+   and the file-bound checksum it declares must equal the checksum the shared
+   toolkit recomputes over the canonical combination of the approved values and
+   the connected data bytes.
 3. **Embedded header and data** (`form`, `connection=local`, embedded FH* file):
-   one connected file displayed; same verification/report behavior.
+   one connected file displayed; the metadata table shows that file's own
+   header values, and the bounded worker verifies the carrier's schema and
+   byte integrity.
 
 ## Reproduce
 
@@ -39,51 +64,29 @@ PYTHONPATH=src .venv/bin/python scripts/demo_goal2.py /tmp/fhj-goal2-demo
 .venv/bin/pytest -q
 ```
 
-Artifacts are written to the output directory (`manifest.json` + scenario HTML/YAML/JSON).
-
-Every saved scenario page uses relative links to retained YAML/JSON artifacts;
-connected scenarios also link to `embedded.fhr.fa` in that directory. The script
-checks every non-fragment link for a nonempty local target. The checked-in
-`examples/goal2-embedded.fhr.fa` is the synthetic fixture produced by the existing
-test helper, retained here so the demo does not import test internals. It is not
-a biological dataset or an independently verified attribution record.
-
-## HTTP access and selected revisions
-
-The demo endpoint is disabled unless `FHJ_ENABLE_ARTICLE_DEMO=True`. When enabled,
-the host must provide an authenticated `request.user` whose
-`has_perm("fhj_view_evidence")` and
-`has_perm("fhj_view_evidence", submission)` both succeed. The latter is an
-object-level check; a global permission alone does not grant access to another
-submission. A host authentication/authorization backend is required. This is
-an evidence preview, not a public article publication endpoint, and pending
-approval does not make it public. Rendering helpers are internal trusted calls.
-The host must populate `source_path` from server-controlled attachment storage;
-it must never accept a user-supplied filesystem path. This local demo is not a
-storage sandbox. Production storage lookup/root enforcement belongs to the
-host integration under #15, before enabling this preview on a deployment.
-
-`?download=source` serves the selected attachment through the same authorization
-checks. It returns an identity-checked snapshot with a generic attachment name,
-never a `file://` link or server path. Changed/missing revisions fail closed.
-Snapshots are bounded by `FHJ_DEMO_MAX_SOURCE_BYTES` (default 64 MiB) for this
-local demo; this is not large-genome production storage infrastructure.
-
-For embedded FASTA submissions, metadata is extracted through Tools-Python
-from that snapshot, not from `generated_metadata`. This demo does not introduce
-embedded gzip/GFA/GFF3 parsing support. The labeled field/value table preserves
-the shared microdata representation. Historical worker outcomes, completion-time
-staleness, timestamp and recorded digests are shown separately from current
-submission status; invalidation removes the current verified badge.
+Artifacts are written to the output directory (`manifest.json` + scenario
+HTML/YAML/JSON + the retained assembly artifacts). Every link in a saved page
+points at a file in that directory, so the pages work offline; the script
+fails if a saved page points at a missing or non-relative artifact.
 
 ## Boundaries
 
 - Reuses Tools-Python (`fair-bioheaders`) as the Janeway-facing adapter surface;
   the bounded worker uses Tools-Python/Rust-engine provenance when available.
+  The plugin implements no FH* rule of its own: no checksum algorithm, no
+  schema validator, no header parser, no exporter.
 - Metadata validation is separate from data verification. File-only PASS is not
   treated as generated-metadata validation.
 - External identifiers must identify a selected file/version before bytes can be
   verified (#16 pending).
-- No plugin-local FH semantic parser/checksum/schema/export implementation.
+- The article page and every download require an authenticated account with the
+  evidence-viewing permission. Sequential submission ids are not access
+  control, and connected files are served only for the captured revision.
+- The detached metadata check (`fair-bioheaders-janeway-detached-check/1`) runs
+  the shared toolkit in the plugin process, because the connected data file of a
+  detached submission carries no FH* header for the worker subprocess to check.
+  It is a plugin-local contract, separate from the bounded worker contract
+  (`fair-bioheaders-janeway-worker/1`).
 - No production compatibility claim, no DOI registration, no Janeway plugin
-  listing/installation claim.
+  listing/installation claim. The #17 production integration (Janeway rendering,
+  JATS handling, release) is still open.

@@ -2,6 +2,12 @@
 """Bounded local demo views for article workflow rendering.
 
 Not a production Janeway integration. No Q3b/production claim.
+
+Every request here is gated: the article preview is disabled unless the host
+enables it, and the article page and every download require an authenticated
+actor with the evidence-viewing permission, globally and for the object.
+Sequential submission ids are not an access control, and unpublished metadata,
+verification details and connected file bytes are not public.
 """
 
 from __future__ import annotations
@@ -13,7 +19,7 @@ from django.views.decorators.http import require_GET
 from .article import ArticleRenderError, build_download_artifact, render_article_html
 from .models import RouteSubmission
 from .permissions import PERM_VIEW_EVIDENCE
-from .source import SourceUnavailable, source_snapshot
+from .source import SourceUnavailable, metadata_snapshot, source_snapshot
 
 
 @require_GET
@@ -42,6 +48,17 @@ def article_demo(request, submission_id: int):
             as_attachment=True,
             filename=f"submission-{submission.pk}-source.bin",
             content_type="application/octet-stream",
+        )
+    if fmt == "metadata":
+        try:
+            document = metadata_snapshot(submission)
+        except SourceUnavailable:
+            return HttpResponse("Selected metadata revision unavailable", status=409)
+        return FileResponse(
+            document,
+            as_attachment=True,
+            filename=f"submission-{submission.pk}-metadata.yaml",
+            content_type="application/yaml",
         )
     if fmt:
         try:

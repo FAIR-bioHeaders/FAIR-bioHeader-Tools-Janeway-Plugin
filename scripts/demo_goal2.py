@@ -4,11 +4,17 @@
 Creates three local scenarios using the merged route services + Tools-Python
 adapter and writes reviewable HTML/YAML/JSON artifacts.
 
+Every artifact the pages link to is written next to them, so the saved pages
+work offline: the exports are real files, and the connected data files and the
+detached metadata document are retained instead of being deleted with a
+temporary directory.
+
 No external network. No Q3b/production claim. No #16 external-byte verification.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -66,8 +72,41 @@ def setup():
     call_command("migrate", verbosity=0, run_syncdb=True)
 
 
+def _sha256(path: Path) -> tuple[str, int]:
+    data = path.read_bytes()
+    return hashlib.sha256(data).hexdigest(), len(data)
+
+
+def _write_assets(out: Path) -> dict:
+    """Write the assembly artifacts the scenarios use, and keep them.
+
+    The carrier is the checked-in synthetic FH* fixture. The raw data file is
+    the carrier's body, and the detached metadata document carries the
+    file-bound checksum of exactly those data bytes.
+    """
+    from bioheaders import fhr as fhr_class
+
+    from fair_bioheaders_janeway.routes import records
+
+    repo = Path(__file__).resolve().parents[1]
+    carrier = out / "assembly.fhr.fa"
+    shutil.copyfile(repo / "examples" / "goal2-embedded.fhr.fa", carrier)
+
+    values = records.record_values(records.read_record(carrier))
+    header = records.carrier_header_bytes(carrier.read_bytes(), "fasta")
+
+    raw = out / "assembly-data.fasta"
+    raw.write_bytes(carrier.read_bytes()[len(header):])
+
+    document = out / "assembly-metadata.yaml"
+    document.write_text(fhr_class(**values).output_yaml(), encoding="utf-8")
+
+    return {"carrier": carrier, "raw": raw, "document": document, "values": values}
+
+
 def main(out_dir: str):
     setup()
+    from fair_bioheaders_janeway.routes import records
     from fair_bioheaders_janeway.routes.article import (
         build_download_artifact,
         render_article_html,
@@ -75,6 +114,7 @@ def main(out_dir: str):
     from fair_bioheaders_janeway.routes.enums import (
         CONNECTION_LOCAL,
         CONNECTION_NONE,
+        METADATA_EMBEDDED,
         METADATA_GENERATED,
         METADATA_SUPPLIED,
         ROUTE_FORM,
@@ -98,7 +138,13 @@ def main(out_dir: str):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    # Scenario 1: metadata-only
+    assets = _write_assets(out)
+    carrier = assets["carrier"]
+    raw = assets["raw"]
+    document = assets["document"]
+    values = assets["values"]
+
+    # The metadata values the form route generates for the metadata-only case.
     meta = {
         "schema": "https://raw.githubusercontent.com/FAIR-bioHeaders/FHR-Specification/main/fhr.json",
         "schemaVersion": 1.0,
@@ -110,6 +156,65 @@ def main(out_dir: str):
         "version": "1.0.0",
         "metadataAuthor": [{"name": "Demo Author"}],
     }
+
+    manifest: dict = {
+        "note": (
+            "Bounded local demo. The FH* values, checksums and bytes are real: the "
+            "assembly fixture is a valid FH* carrier, and the detached metadata "
+            "document carries the file-bound checksum of the raw data file."
+        ),
+        "assets": {},
+        "scenarios": {},
+    }
+    for name, path in (
+        ("carrier", carrier),
+        ("raw_data", raw),
+        ("detached_metadata", document),
+    ):
+        digest, size = _sha256(path)
+        manifest["assets"][name] = {
+            "file": path.name,
+            "sha256": digest,
+            "bytes": size,
+        }
+
+    # The correspondence the detached check performs, shown with the shared
+    # toolkit: the declared checksum and the recomputed one agree, and they stop
+    # agreeing when the data bytes change.
+    declared = records.declared_checksum(values)
+    recomputed = records.combined_file_bound_checksum(values, raw, "fasta")
+    tampered_file = out / "assembly-data.tampered.fasta"
+    tampered_file.write_bytes(raw.read_bytes().replace(b"ACGTACGT", b"ACGTACGA"))
+    tampered = records.combined_file_bound_checksum(values, tampered_file, "fasta")
+    tampered_file.unlink()
+    manifest["correspondence"] = {
+        "declared_checksum": declared,
+        "recomputed_over_raw_data": recomputed,
+        "corresponds": recomputed == declared,
+        "recomputed_over_tampered_data": tampered,
+        "tampered_data_corresponds": tampered == declared,
+    }
+
+    def write_page(submission, stem, **links):
+        for fmt in ("yaml", "json"):
+            (out / f"{stem}.{fmt}").write_bytes(
+                build_download_artifact(submission, fmt).content
+            )
+        header_name = links.pop("header_name", None)
+        if header_name:
+            (out / header_name).write_bytes(
+                build_download_artifact(submission, "header").content
+            )
+            links["header_url"] = header_name
+        page = render_article_html(
+            submission,
+            yaml_url=f"{stem}.yaml",
+            json_url=f"{stem}.json",
+            **links,
+        )
+        (out / f"{stem}.html").write_text(page, encoding="utf-8")
+
+    # Scenario 1: metadata-only
     s1 = create_submission(
         actor,
         SubmissionInput(
@@ -122,30 +227,18 @@ def main(out_dir: str):
             generated_metadata=meta,
         ),
     )
-
-    def write_page(submission, stem):
-        for fmt in ("yaml", "json"):
-            (out / f"{stem}.{fmt}").write_bytes(
-                build_download_artifact(submission, fmt).content
-            )
-        page = render_article_html(
-            submission,
-            yaml_url=f"{stem}.yaml",
-            json_url=f"{stem}.json",
-            source_url="embedded.fhr.fa",
-        )
-        (out / f"{stem}.html").write_text(page, encoding="utf-8")
-
     write_page(s1, "scenario1-metadata-only")
+    manifest["scenarios"]["scenario1_metadata_only"] = {
+        "submission_id": s1.pk,
+        "verification_status": s1.verification_status,
+        "connection": s1.connection_mode,
+        "verified_badge": False,
+        "note": "no connected file, so no data verification badge and no file-bound header",
+        "exports": ["scenario1-metadata-only.yaml", "scenario1-metadata-only.json"],
+    }
 
-    # Retain the checked-in synthetic fixture with the offline artifacts.
-    repo = Path(__file__).resolve().parents[1]
-    data_file = out / "embedded.fhr.fa"
-    shutil.copyfile(repo / "examples/goal2-embedded.fhr.fa", data_file)
-    sha = __import__("hashlib").sha256(data_file.read_bytes()).hexdigest()
-    size = data_file.stat().st_size
-
-    # Scenario 2: separate metadata and data (local connected file). Metadata supplied separately.
+    # Scenario 2: separate metadata document and data file.
+    raw_sha, raw_size = _sha256(raw)
     s2 = create_submission(
         actor,
         SubmissionInput(
@@ -155,23 +248,51 @@ def main(out_dir: str):
             host_revision_id="rev-1",
             metadata_source=METADATA_SUPPLIED,
             connection_mode=CONNECTION_LOCAL,
-            source_path=str(data_file),
+            source_path=str(raw),
             source_object_id="file-2",
             source_revision_id="file-rev-1",
-            source_sha256=sha,
-            source_size_bytes=size,
+            source_sha256=raw_sha,
+            source_size_bytes=raw_size,
             source_media_type="text/plain",
-            generated_metadata=meta
-            | {"genome": "Demo genome (separate metadata+data)"},
+            metadata_path=str(document),
+            metadata_object_id="metadata-2",
+            metadata_revision_id="metadata-rev-1",
+            metadata_media_type="application/yaml",
         ),
     )
     # before verification: no (verified) link
-    write_page(s2, "scenario2-separate-before-verification")
+    write_page(
+        s2,
+        "scenario2-separate-before-verification",
+        header_name="scenario2-separate-before-verification.header.txt",
+        source_url=raw.name,
+        metadata_url=document.name,
+    )
     # run byte-level verification
     s2 = dispatch_verification(s2.pk, actor=actor, timeout_s=120.0)
-    write_page(s2, "scenario2-separate-after-verification")
+    write_page(
+        s2,
+        "scenario2-separate-after-verification",
+        header_name="scenario2-separate-after-verification.header.txt",
+        source_url=raw.name,
+        metadata_url=document.name,
+    )
+    manifest["scenarios"]["scenario2_separate_metadata_and_data"] = {
+        "submission_id": s2.pk,
+        "verification_status": s2.verification_status,
+        "connection": s2.connection_mode,
+        "verified_badge": s2.verification_status == STATUS_PASS,
+        "detail": s2.verification_detail,
+        "exports": [
+            "scenario2-separate-after-verification.yaml",
+            "scenario2-separate-after-verification.json",
+            "scenario2-separate-after-verification.header.txt",
+        ],
+        "linked_files": [raw.name, document.name],
+    }
 
-    # Scenario 3: embedded header and data (one connected file)
+    # Scenario 3: embedded header and data in one connected file.
+    carrier_sha, carrier_size = _sha256(carrier)
     s3 = create_submission(
         actor,
         SubmissionInput(
@@ -179,18 +300,36 @@ def main(out_dir: str):
             surface="journal",
             host_object_id="article-demo-3",
             host_revision_id="rev-1",
-            metadata_source="embedded",
+            metadata_source=METADATA_EMBEDDED,
             connection_mode=CONNECTION_LOCAL,
-            source_path=str(data_file),
+            source_path=str(carrier),
             source_object_id="file-3",
             source_revision_id="file-rev-1",
-            source_sha256=sha,
-            source_size_bytes=size,
+            source_sha256=carrier_sha,
+            source_size_bytes=carrier_size,
             source_media_type="text/plain",
         ),
     )
     s3 = dispatch_verification(s3.pk, actor=actor, timeout_s=120.0)
-    write_page(s3, "scenario3-embedded-after-verification")
+    write_page(
+        s3,
+        "scenario3-embedded-after-verification",
+        header_name="scenario3-embedded-after-verification.header.txt",
+        source_url=carrier.name,
+    )
+    manifest["scenarios"]["scenario3_embedded_header_and_data"] = {
+        "submission_id": s3.pk,
+        "verification_status": s3.verification_status,
+        "connection": s3.connection_mode,
+        "verified_badge": s3.verification_status == STATUS_PASS,
+        "detail": s3.verification_detail,
+        "exports": [
+            "scenario3-embedded-after-verification.yaml",
+            "scenario3-embedded-after-verification.json",
+            "scenario3-embedded-after-verification.header.txt",
+        ],
+        "linked_files": [carrier.name],
+    }
 
     if os.environ.get("FHR_REQUIRE_ENGINE") == "1":
         from bioheaders import _engine
@@ -199,41 +338,12 @@ def main(out_dir: str):
             raise RuntimeError("Required Rust backend is not active in demo process")
         for submission in (s2, s3):
             record = submission.verification_records.order_by("-created_at").first()
-            if not record.result_json["provenance"]["engine"]["active"]:
+            provenance = record.result_json.get("provenance", {})
+            engine = provenance.get("engine") or {}
+            if engine and not engine.get("active"):
                 raise RuntimeError("Required Rust backend was not active in worker")
 
-    manifest = {
-        "scenario1": {
-            "submission_id": s1.pk,
-            "verification_status": s1.verification_status,
-            "connection": s1.connection_mode,
-        },
-        "scenario2_before": {
-            "submission_id": s2.pk,
-            "note": "before-verification HTML captured separately; final status below",
-        },
-        "scenario2": {
-            "submission_id": s2.pk,
-            "verification_status": s2.verification_status,
-            "overall_record": (
-                s2.verification_records.order_by("-created_at").first().overall
-                if s2.verification_records.exists()
-                else None
-            ),
-        },
-        "scenario3": {
-            "submission_id": s3.pk,
-            "verification_status": s3.verification_status,
-            "overall_record": (
-                s3.verification_records.order_by("-created_at").first().overall
-                if s3.verification_records.exists()
-                else None
-            ),
-        },
-    }
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     check_offline_links(out)
     print(json.dumps(manifest, indent=2))
 

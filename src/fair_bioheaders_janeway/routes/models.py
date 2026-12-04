@@ -57,12 +57,25 @@ class RouteSubmission(models.Model):
     context_size_bytes = models.BigIntegerField(null=True, blank=True)
     context_path = models.TextField(blank=True, default="")
 
+    # Detached metadata document identity (a supplied YAML/JSON FH* record that
+    # is submitted separately from the data file it describes). Captured like
+    # the source identity so a changed document invalidates the evidence.
+    metadata_object_id = models.CharField(max_length=255, blank=True, default="")
+    metadata_revision_id = models.CharField(max_length=255, blank=True, default="")
+    metadata_sha256 = models.CharField(max_length=64, blank=True, default="")
+    metadata_size_bytes = models.BigIntegerField(null=True, blank=True)
+    metadata_path = models.TextField(blank=True, default="")
+    metadata_media_type = models.CharField(max_length=255, blank=True, default="")
+
     # External reference (exact selection owned by #16 - pending here)
     external_reference = models.TextField(blank=True, default="")
     external_selection_status = models.CharField(max_length=32, blank=True, default="")  # pending_dependency/unsupported/selected
     external_selection_detail = models.TextField(blank=True, default="")
 
-    # Form-generated metadata payload (plugin-owned; shared FH semantics via Tools-Python at verification time)
+    # Approved metadata payload (plugin-owned). For a form route this holds the
+    # form-generated values; for a supplied route without a detached metadata
+    # document it holds the supplied values. A detached document or an embedded
+    # carrier is read from its own captured revision instead (see records.py).
     generated_metadata = models.JSONField(null=True, blank=True)
 
     # Evidence / presentation state
@@ -117,7 +130,15 @@ class RouteSubmission(models.Model):
 
 
 class FHVerificationRecord(models.Model):
-    """Revision-bound worker execution record."""
+    """Revision-bound verification execution record.
+
+    ``contract_version`` names the contract the recorded execution followed:
+    ``fair-bioheaders-janeway-worker/1`` for the bounded subprocess worker, or
+    ``fair-bioheaders-janeway-detached-check/1`` for the detached
+    metadata-document check, which runs the shared toolkit in the plugin process
+    because the connected data file of a detached submission carries no FH*
+    header for the worker to check.
+    """
 
     submission = models.ForeignKey(RouteSubmission, on_delete=models.CASCADE, related_name="verification_records")
     contract_version = models.CharField(max_length=128)

@@ -18,6 +18,7 @@ from fair_bioheaders_janeway.routes.article import (
     ArticleRenderError,
     build_download_artifact,
     render_article_html,
+    render_metadata_microdata_table,
 )
 from fair_bioheaders_janeway.routes.enums import (
     CONNECTION_LOCAL,
@@ -26,6 +27,8 @@ from fair_bioheaders_janeway.routes.enums import (
     METADATA_GENERATED,
     METADATA_SUPPLIED,
     ROUTE_FORM,
+    STATUS_FAIL,
+    STATUS_INVALIDATED,
     STATUS_PASS,
 )
 from fair_bioheaders_janeway.routes.permissions import (
@@ -540,3 +543,227 @@ if HAS_DJANGO:
                 response = article_demo(request, sub.pk)
                 self.assertEqual(response.status_code, 400)
                 self.assertNotIn(b"Traceback", response.content)
+
+
+if HAS_DJANGO:
+
+    @override_settings(
+        FHJ_ENABLE_FORM_ROUTE=True,
+        FHJ_ENABLE_REFERENCE_ROUTE=True,
+        FHJ_ENABLE_HYBRID_ROUTE=False,
+    )
+    class DetachedMetadataDocumentTests(TestCase):
+        """A metadata document supplied separately from the data file it describes.
+
+        The connected data file of a detached submission carries no FH* header,
+        so the correspondence between the supplied document and the connected
+        bytes is what the verification establishes.
+        """
+
+        def setUp(self):
+            import tempfile
+            import shutil
+
+            from bioheaders import fhr as fhr_class
+
+            from fair_bioheaders_janeway.routes import records
+
+            self.td = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: shutil.rmtree(self.td, ignore_errors=True))
+            self.carrier = self.td / "assembly.fhr.fa"
+            make_valid_fhr_fasta(self.carrier)
+            self.values = records.record_values(records.read_record(self.carrier))
+            header = records.carrier_header_bytes(self.carrier.read_bytes(), "fasta")
+            self.raw = self.td / "assembly-data.fasta"
+            self.raw.write_bytes(self.carrier.read_bytes()[len(header):])
+            self.document = self.td / "assembly-metadata.yaml"
+            self.document.write_text(
+                fhr_class(**self.values).output_yaml(), encoding="utf-8"
+            )
+
+        def detached_submission(self, document=None, source=None):
+            source = source or self.raw
+            document = document or self.document
+            sha, size = _sha256(source)
+            return create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="detached",
+                    host_revision_id="r1",
+                    metadata_source=METADATA_SUPPLIED,
+                    connection_mode=CONNECTION_LOCAL,
+                    source_path=str(source),
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                    source_sha256=sha,
+                    source_size_bytes=size,
+                    source_media_type="text/plain",
+                    metadata_path=str(document),
+                    metadata_object_id="metadata",
+                    metadata_revision_id="mr1",
+                ),
+            )
+
+        def test_detached_document_is_verified_against_the_connected_data(self):
+            sub = self.detached_submission()
+            before = render_article_html(sub)
+            self.assertNotIn(">(verified)<", before)
+            self.assertIn("Detached metadata document", before)
+
+            sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
+            after = render_article_html(sub)
+            self.assertEqual(sub.verification_status, STATUS_PASS)
+            self.assertIn('class="fh-verified-link muted"', after)
+            # The table states the values of the verified assembly.
+            self.assertIn("Testus synthetica", after)
+            self.assertIn("Test Author", after)
+
+        def test_detached_document_that_does_not_describe_the_data_is_not_verified(self):
+            from bioheaders import fhr as fhr_class
+
+            other = dict(self.values)
+            other["checksum"] = "A" * 43 + "="
+            wrong = self.td / "wrong-metadata.yaml"
+            wrong.write_text(fhr_class(**other).output_yaml(), encoding="utf-8")
+            sub = self.detached_submission(document=wrong)
+            sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
+            self.assertEqual(sub.verification_status, STATUS_FAIL)
+            html = render_article_html(sub)
+            self.assertNotIn(">(verified)<", html)
+            self.assertIn("does not match", html)
+
+        def test_tampered_data_breaks_the_detached_correspondence(self):
+            tampered = self.td / "tampered-data.fasta"
+            tampered.write_bytes(self.raw.read_bytes().replace(b"ACGTACGT", b"ACGTACGA"))
+            sub = self.detached_submission(source=tampered)
+            sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
+            self.assertEqual(sub.verification_status, STATUS_FAIL)
+            self.assertNotIn(">(verified)<", render_article_html(sub))
+
+        def test_changed_metadata_document_invalidates_the_evidence(self):
+            from fair_bioheaders_janeway.routes.services import (
+                apply_detached_metadata_change,
+            )
+
+            sub = self.detached_submission()
+            sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
+            self.assertEqual(sub.verification_status, STATUS_PASS)
+
+            replacement = self.td / "replacement-metadata.yaml"
+            replacement.write_bytes(self.document.read_bytes())
+            sub = apply_detached_metadata_change(
+                sub.pk,
+                actor=actor(),
+                new_metadata_path=str(replacement),
+                new_metadata_object_id="metadata",
+                new_metadata_revision_id="mr2",
+            )
+            self.assertEqual(sub.verification_status, STATUS_INVALIDATED)
+            self.assertNotIn(">(verified)<", render_article_html(sub))
+
+        def test_rendered_table_is_the_machine_readable_microdata(self):
+            from bioheaders import fhr as fhr_class
+
+            sub = self.detached_submission()
+            table = render_metadata_microdata_table(sub)
+            parsed = fhr_class()
+            parsed.input_microdata(table)
+            self.assertEqual(
+                parsed.output_yaml(), fhr_class(**self.values).output_yaml()
+            )
+            # The export is generated from that same table.
+            document = build_download_artifact(sub, "yaml").content.decode("utf-8")
+            self.assertEqual(document, parsed.output_yaml())
+
+        def test_file_bound_header_download_matches_the_connected_file(self):
+            from bioheaders import fhr as fhr_class
+
+            sub = self.detached_submission()
+            artifact = build_download_artifact(sub, "header")
+            self.assertEqual(
+                artifact.content,
+                fhr_class(**self.values).output_fasta().encode("utf-8"),
+            )
+            self.assertEqual(artifact.media_type, "text/plain")
+
+        def test_embedded_header_download_is_the_carrier_bytes(self):
+            sha, size = _sha256(self.carrier)
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="embedded",
+                    host_revision_id="r1",
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    source_path=str(self.carrier),
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                    source_sha256=sha,
+                    source_size_bytes=size,
+                    source_media_type="text/plain",
+                ),
+            )
+            artifact = build_download_artifact(sub, "header")
+            self.assertEqual(
+                artifact.content,
+                self.carrier.read_bytes()[
+                    : len(self.carrier.read_bytes())
+                    - len(self.raw.read_bytes())
+                ],
+            )
+
+        def test_metadata_only_has_no_file_bound_header_download(self):
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="meta-only",
+                    host_revision_id="r1",
+                    metadata_source=METADATA_GENERATED,
+                    connection_mode=CONNECTION_NONE,
+                    generated_metadata=META,
+                ),
+            )
+            with self.assertRaises(ArticleRenderError):
+                build_download_artifact(sub, "header")
+
+        def test_page_exposes_no_local_path_and_no_file_url(self):
+            sub = self.detached_submission()
+            page = render_article_html(sub)
+            self.assertNotIn("file://", page)
+            self.assertNotIn(str(self.td), page)
+            self.assertNotIn(str(self.raw), page)
+            self.assertIn("?download=source", page)
+            self.assertIn("?download=metadata", page)
+
+        def test_supplied_payload_that_contradicts_the_file_is_disclosed(self):
+            # The connected file is the verified revision; a payload that
+            # disagrees with it is not displayed as the approved values.
+            sha, size = _sha256(self.carrier)
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="contradiction",
+                    host_revision_id="r1",
+                    metadata_source=METADATA_SUPPLIED,
+                    connection_mode=CONNECTION_LOCAL,
+                    source_path=str(self.carrier),
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                    source_sha256=sha,
+                    source_size_bytes=size,
+                    source_media_type="text/plain",
+                    generated_metadata=META | {"genome": "Payload that is not in the file"},
+                ),
+            )
+            page = render_article_html(sub)
+            self.assertNotIn("Payload that is not in the file", page)
+            self.assertIn("Testus synthetica", page)
+            self.assertIn("differs from it", page)

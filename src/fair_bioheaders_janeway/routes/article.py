@@ -3,16 +3,21 @@
 
 This module renders a reviewable article workflow surface for a RouteSubmission:
 - always-present metadata table (HTML microdata generated via Tools-Python)
-- downloadable metadata export generated from approved table metadata values
-  (microdata -> Tools-Python parse -> YAML/JSON), not from scraped visible text
+- downloadable metadata export generated from the rendered table's
+  machine-readable microdata (microdata -> Tools-Python parse -> YAML/JSON),
+  not from scraped visible text
+- downloadable file-bound FH* header when a file is connected
 - supplementary file links when data are connected
 - muted "(verified)" indicator only after byte-level verification PASS
 
 Boundaries:
 - No #16 external byte verification implementation.
 - No #17-complete Janeway production integration/JATS-to-HTML claim.
-- No plugin-local FH semantic parser/checksum implementation; Tools-Python is used.
+- No plugin-local FH semantic parser/checksum/schema/export implementation;
+  Tools-Python is used for every FH* operation.
 - Metadata-only downloads are metadata exports, not file-bound FH* headers.
+- Local filesystem paths are never rendered; connected files are served
+  through the permission-checked HTTP endpoints of views.py.
 """
 
 from __future__ import annotations
@@ -25,15 +30,18 @@ from typing import Any
 from bioheaders import extensions
 from bioheaders import fhr as fhr_class
 
+from . import records
 from .enums import (
     CONNECTION_EXTERNAL,
     CONNECTION_LOCAL,
     CONNECTION_NONE,
     METADATA_EMBEDDED,
+    METADATA_SUPPLIED,
     STATUS_PASS,
 )
+from .microdata import MicrodataError, parse_item_scope
 from .models import RouteSubmission
-from .source import SourceUnavailable, source_snapshot
+from .source import SourceUnavailable, metadata_snapshot, source_snapshot
 
 
 class ArticleRenderError(ValueError):
@@ -48,29 +56,24 @@ class DownloadArtifact:
     label: str
 
 
-def _approved_metadata(submission: RouteSubmission) -> dict[str, Any]:
-    """Return approved metadata values for table/download.
+@dataclass(frozen=True)
+class ArticleLinks:
+    """The hrefs used by the rendered article page.
 
-    Embedded metadata is extracted from an identity-checked source snapshot.
-    Otherwise use the stored generated/supplied payload. A real Janeway
-    integration would bind this to the approved revision/publication context.
+    The default builder points at the plugin's own permission-checked HTTP
+    endpoints. The local demo writes real export files instead and passes
+    relative file names, so the saved page works offline.
     """
-    if submission.metadata_source == METADATA_EMBEDDED:
-        try:
-            with source_snapshot(submission) as source:
-                obj = fhr_class()
-                obj.input_fasta(source)
-                return json.loads(obj.output_json())
-        except (SourceUnavailable, ValueError, TypeError) as exc:
-            raise ArticleRenderError(
-                "Cannot extract metadata from the selected embedded FASTA revision"
-            ) from exc
-    md = submission.generated_metadata
-    if not isinstance(md, dict) or not md:
-        raise ArticleRenderError(
-            "no approved metadata values available for table/download"
-        )
-    return md
+
+    yaml_url: str = "?download=yaml"
+    json_url: str = "?download=json"
+    header_url: str = "?download=header"
+    source_url: str = "?download=source"
+    metadata_url: str = "?download=metadata"
+
+    @staticmethod
+    def for_page() -> "ArticleLinks":
+        return ArticleLinks()
 
 
 def _fhr_from_metadata(metadata: dict[str, Any]) -> fhr_class:
@@ -78,18 +81,105 @@ def _fhr_from_metadata(metadata: dict[str, Any]) -> fhr_class:
     return fhr_class(**metadata)
 
 
-def _table_values(submission):
+def _embedded_values(submission: RouteSubmission, *, required: bool = True) -> dict[str, Any]:
+    """Read the connected carrier's own FH* header through Tools-Python.
+
+    The bytes come from an identity-checked snapshot of the selected source
+    revision, never from a live path, and the caller's replacement payload is
+    never consulted for an embedded record.
+    """
+    if not submission.source_path:
+        if required:
+            raise ArticleRenderError("no connected carrier revision to read")
+        return {}
+    try:
+        with source_snapshot(submission) as snapshot:
+            kind = records.carrier_kind(submission.source_path)
+            record = records.read_record_stream(snapshot, kind)
+            values = records.record_values(record)
+    except SourceUnavailable as exc:
+        raise ArticleRenderError(str(exc)) from exc
+    except records.RecordError as exc:
+        raise ArticleRenderError(str(exc)) from exc
+    except Exception as exc:
+        raise ArticleRenderError(
+            "Cannot extract metadata from the selected embedded revision"
+        ) from exc
+    if not values and required:
+        raise ArticleRenderError("the connected carrier carries no FH* header values")
+    return values
+
+
+def _detached_values(submission: RouteSubmission) -> dict[str, Any]:
+    """Read the separately supplied metadata document through Tools-Python."""
+    if not submission.metadata_path:
+        raise ArticleRenderError("no detached metadata document revision to read")
+    try:
+        with metadata_snapshot(submission) as snapshot:
+            kind = records.metadata_kind(submission.metadata_path)
+            record = records.read_record_stream(snapshot, kind)
+            values = records.record_values(record)
+    except SourceUnavailable as exc:
+        raise ArticleRenderError(str(exc)) from exc
+    except records.RecordError as exc:
+        raise ArticleRenderError(str(exc)) from exc
+    except Exception as exc:
+        raise ArticleRenderError(
+            "Cannot read the detached metadata document revision"
+        ) from exc
+    if not values:
+        raise ArticleRenderError("the detached metadata document carries no values")
+    return values
+
+
+def approved_metadata(submission: RouteSubmission) -> dict[str, Any]:
+    """Return the approved metadata values for the table and the downloads.
+
+    The values are read from the revision they were approved in:
+    - embedded: the connected carrier's own FH* header,
+    - supplied with a detached document: that document's values,
+    - supplied with a connected carrier: the carrier's own header, so the
+      visible table always states the values of the verified bytes,
+    - otherwise: the stored payload.
+    """
+    values, _note = approved_metadata_with_note(submission)
+    return values
+
+
+def approved_metadata_with_note(submission: RouteSubmission) -> tuple[dict[str, Any], str]:
+    """Return the approved values and a note when a payload is superseded."""
+    if submission.metadata_source == METADATA_EMBEDDED:
+        return _embedded_values(submission), ""
+
+    if submission.metadata_source == METADATA_SUPPLIED and submission.metadata_path:
+        return _detached_values(submission), ""
+
+    payload = submission.generated_metadata
+    if not isinstance(payload, dict) or not payload:
+        raise ArticleRenderError("no approved metadata values available for table/download")
+
+    if submission.connection_mode == CONNECTION_LOCAL and submission.source_path:
+        embedded = _embedded_values(submission, required=False)
+        if embedded:
+            if embedded == payload:
+                return embedded, ""
+            return embedded, (
+                "The connected file carries its own FH* header. The table states that "
+                "header, because it is the verified revision; the separately supplied "
+                "payload differs from it and is not shown."
+            )
+    return payload, ""
+
+
+def _table_values(submission: RouteSubmission) -> tuple[str, dict[str, Any], str]:
     """One shared microdata round trip defines both visible and exported values."""
     try:
-        metadata = _approved_metadata(submission)
+        metadata, note = approved_metadata_with_note(submission)
         microdata = _fhr_from_metadata(metadata).output_microdata()
         if not isinstance(microdata, str) or "itemscope" not in microdata:
             raise ArticleRenderError("Tools-Python did not return HTML microdata")
-        parsed = fhr_class()
-        parsed.input_microdata(microdata)
-        values = json.loads(parsed.output_json())
         warning = extensions.left_out_message(metadata, "microdata")
-        return microdata, parsed, values, warning
+        return microdata, metadata, "\n".join(part for part in (note, warning) if part)
     except ArticleRenderError:
         raise
     except Exception as exc:
@@ -97,59 +187,134 @@ def _table_values(submission):
 
 
 def render_metadata_microdata_table(submission: RouteSubmission) -> str:
-    """Render always-present HTML microdata table using Tools-Python."""
-    microdata, parsed, metadata, warning = _table_values(submission)
-    # Keep the shared machine representation intact, with a labeled human table.
+    """Render the always-present metadata table as labelled, accessible rows.
+
+    The machine-readable microdata is produced by Tools-Python. The table adds
+    the visible field/value rows and the accessible headers around it; the
+    shared microdata stays inside the cells, so the shared parser reads the
+    rendered table back to the same approved values.
+    """
+    microdata, _metadata, note = _table_values(submission)
+    try:
+        scope = parse_item_scope(microdata)
+    except MicrodataError as exc:
+        raise ArticleRenderError(f"Tools-Python microdata could not be read: {exc}") from exc
+    if not scope.children:
+        raise ArticleRenderError("Tools-Python microdata carries no properties")
+
     rows = "".join(
-        '<tr><th scope="row">'
-        + html.escape(str(key))
+        "<tr><th scope=\"row\">"
+        + html.escape(prop)
         + "</th><td>"
-        + html.escape(json.dumps(value, ensure_ascii=False))
+        + markup
         + "</td></tr>"
-        for key, value in metadata.items()
+        for prop, markup in scope.children
     )
+    note_html = f'<p class="fh-export-warning">{html.escape(note)}</p>' if note else ""
     return (
         '<section class="fh-metadata" aria-label="FAIR bioHeaders metadata">'
         "<h2>FAIR bioHeaders metadata</h2>"
         '<div class="fh-metadata-table" data-fh-approved-revision="'
         + html.escape(submission.host_revision_id)
         + '">'
-        + (
-            '<p class="fh-export-warning">' + html.escape(warning) + "</p>"
-            if warning
-            else ""
-        )
-        + "<div hidden>"
-        + microdata
-        + "</div>"
-        + "<table><caption>FH metadata fields</caption><thead><tr>"
-        + '<th scope="col">Field</th><th scope="col">Value</th></tr></thead>'
-        + "<tbody>"
+        + note_html
+        + '<table itemscope itemtype="'
+        + html.escape(scope.itemtype, quote=True)
+        + '">'
+        "<caption>FH metadata fields</caption>"
+        "<thead><tr>"
+        '<th scope="col">Field</th><th scope="col">Value</th>'
+        "</tr></thead>"
+        "<tbody>"
         + rows
         + "</tbody></table></div></section>"
     )
 
 
-def build_download_artifact(submission: RouteSubmission, fmt: str) -> DownloadArtifact:
-    """Build a metadata download from approved table microdata values.
+def _parsed_table_values(submission: RouteSubmission) -> fhr_class:
+    """Parse the rendered table's microdata with the shared parser.
 
-    The export is generated from metadata parsed from the machine-readable
-    microdata produced for the approved values (Tools-Python round trip), not by
-    scraping visible table text.
+    The downloadable documents are generated from the table the reader sees,
+    so the visible table and the download cannot drift apart.
     """
-    if fmt not in {"yaml", "json"}:
-        raise ArticleRenderError(f"unsupported download format: {fmt}")
-    _, parsed, _, _ = _table_values(submission)
+    table = render_metadata_microdata_table(submission)
+    parsed = fhr_class()
     try:
-        content = getattr(parsed, f"output_{fmt}")().encode("utf-8")
+        parsed.input_microdata(table)
     except Exception as exc:
-        raise ArticleRenderError("Shared metadata serialization failed") from exc
-    return DownloadArtifact(
-        filename=f"fh-metadata-submission-{submission.pk}.{fmt}",
-        media_type=f"application/{fmt}",
-        content=content,
-        label=f"Download metadata ({fmt.upper()})",
-    )
+        raise ArticleRenderError(
+            "The rendered table could not be parsed by Tools-Python"
+        ) from exc
+    return parsed
+
+
+def build_download_artifact(submission: RouteSubmission, fmt: str) -> DownloadArtifact:
+    """Build a download from the rendered table (or the connected carrier).
+
+    The metadata exports are generated from the machine-readable microdata of
+    the table the reader sees (a Tools-Python round trip), not by scraping
+    visible cell text. The header download is the connected carrier's own FH*
+    header bytes, unmodified.
+    """
+    if fmt in {"yaml", "json"}:
+        parsed = _parsed_table_values(submission)
+        try:
+            content = getattr(parsed, f"output_{fmt}")().encode("utf-8")
+        except Exception as exc:
+            raise ArticleRenderError("Shared metadata serialization failed") from exc
+        return DownloadArtifact(
+            filename=f"fh-metadata-submission-{submission.pk}.{fmt}",
+            media_type=f"application/{fmt}",
+            content=content,
+            label=f"Download metadata ({fmt.upper()})",
+        )
+
+    if fmt == "header":
+        content = header_bytes(submission)
+        return DownloadArtifact(
+            filename=f"fh-header-submission-{submission.pk}.txt",
+            media_type="text/plain",
+            content=content,
+            label="Download FH* header (file-bound)",
+        )
+
+    raise ArticleRenderError(f"unsupported download format: {fmt}")
+
+
+def header_bytes(submission: RouteSubmission) -> bytes:
+    """Return the file-bound FH* header bytes for the connected file.
+
+    For a carrier with an embedded header the author's own header bytes are
+    returned unmodified. For a detached metadata document the shared canonical
+    rendering of the approved values is returned; its checksum is the one the
+    document declares for the connected data file. A metadata-only submission
+    has no connected file and therefore no file-bound header.
+    """
+    if submission.connection_mode == CONNECTION_NONE or submission.intentionally_metadata_only:
+        raise ArticleRenderError(
+            "this submission has no connected file, so it has no file-bound FH* header"
+        )
+    if not submission.source_path:
+        raise ArticleRenderError("no connected file revision to take the header from")
+
+    if submission.connection_mode == CONNECTION_LOCAL:
+        try:
+            with source_snapshot(submission) as snapshot:
+                content = snapshot.read()
+                kind = records.carrier_kind(submission.source_path)
+                block = records.carrier_header_bytes(content, kind)
+        except SourceUnavailable as exc:
+            raise ArticleRenderError(str(exc)) from exc
+        except records.RecordError:
+            block = b""
+        if block:
+            return block
+
+    metadata = approved_metadata(submission)
+    try:
+        return records.canonical_header_bytes(metadata)
+    except records.RecordError as exc:
+        raise ArticleRenderError(str(exc)) from exc
 
 
 def verification_badge_html(submission: RouteSubmission) -> str:
@@ -168,6 +333,8 @@ def verification_badge_html(submission: RouteSubmission) -> str:
     # Only a real byte-level verification PASS may show the muted verified link.
     if (
         submission.verification_status == STATUS_PASS
+        and submission.optional_verified_badge_allowed
+        and submission.optional_verified_badge_status == STATUS_PASS
         and not submission.is_form_generated
     ):
         return (
@@ -190,9 +357,10 @@ def verification_badge_html(submission: RouteSubmission) -> str:
 def supplementary_files_html(
     submission: RouteSubmission,
     *,
-    yaml_url="?download=yaml",
-    json_url="?download=json",
-    source_url="?download=source",
+    yaml_url: str = "?download=yaml",
+    json_url: str = "?download=json",
+    source_url: str = "?download=source",
+    metadata_url: str = "?download=metadata",
 ) -> str:
     links: list[str] = []
     if submission.connection_mode in {CONNECTION_LOCAL, CONNECTION_EXTERNAL} and (
@@ -202,7 +370,7 @@ def supplementary_files_html(
     ):
         label = (
             "Connected data file"
-            if submission.metadata_source != "embedded"
+            if submission.metadata_source != METADATA_EMBEDDED
             else "Connected FH* data file (embedded header + data)"
         )
         # Never expose a server path or imply that an unselected external file is downloadable.
@@ -219,7 +387,7 @@ def supplementary_files_html(
     # show the metadata export as a supplementary metadata file too.
     if (
         submission.connection_mode == CONNECTION_LOCAL
-        and submission.metadata_source != "embedded"
+        and submission.metadata_source != METADATA_EMBEDDED
     ):
         links.append(
             f'<li><a class="fh-supplementary-metadata" href="{html.escape(yaml_url, quote=True)}">Metadata (YAML, approved values)</a></li>'
@@ -227,6 +395,10 @@ def supplementary_files_html(
         links.append(
             f'<li><a class="fh-supplementary-metadata-json" href="{html.escape(json_url, quote=True)}">Metadata (JSON, approved values)</a></li>'
         )
+        if submission.metadata_path:
+            links.append(
+                f'<li><a class="fh-supplementary-metadata-document" href="{html.escape(metadata_url, quote=True)}">Detached metadata document (supplied separately)</a></li>'
+            )
 
     if not links:
         return '<section class="fh-supplementary" aria-label="Supplementary files"><h2>Supplementary files</h2><p>No connected data file.</p></section>'
@@ -237,9 +409,24 @@ def supplementary_files_html(
 
 
 def latest_verification_report_html(submission: RouteSubmission) -> str:
+    """Render the recorded verification evidence and the current status.
+
+    The recorded outcome is completion-time evidence for the revision it was
+    run against. It is labelled as such, and the current submission status is
+    shown separately, so a stale or invalidated record cannot be read as a
+    current pass.
+    """
     record = submission.verification_records.order_by("-created_at").first()
+    current = (
+        f"<p>Current submission verification: <strong>{html.escape(submission.verification_status)}</strong></p>"
+        f'<p>{html.escape(submission.verification_detail or "")}</p>'
+    )
     if record is None:
-        return '<section id="fh-verification-report" class="fh-report"><h2>Verification report</h2><p>No verification run recorded.</p></section>'
+        return (
+            '<section id="fh-verification-report" class="fh-report"><h2>Verification report</h2>'
+            + current
+            + "<p>No verification run recorded.</p></section>"
+        )
     rows = []
     result = record.result_json or {}
     layers = result.get("layers") or []
@@ -254,9 +441,8 @@ def latest_verification_report_html(submission: RouteSubmission) -> str:
     )
     return (
         '<section id="fh-verification-report" class="fh-report"><h2>Verification report</h2>'
-        f"<p>Current submission verification: <strong>{html.escape(submission.verification_status)}</strong></p>"
-        f'<p>{html.escape(submission.verification_detail or "")}</p>'
-        f"<p>Latest recorded worker run (historical snapshot): <strong>{html.escape(record.overall)}</strong>; "
+        + current
+        + f"<p>Latest recorded worker run (historical snapshot): <strong>{html.escape(record.overall)}</strong>; "
         f"recorded at {html.escape(record.created_at.isoformat())}; stale at completion={record.stale}.</p>"
         f'<p>Recorded source SHA-256: <code>{html.escape(record.source_sha256 or "not recorded")}</code>; '
         f'context SHA-256: <code>{html.escape(record.context_sha256 or "not recorded")}</code>.</p>'
@@ -272,19 +458,42 @@ def latest_verification_report_html(submission: RouteSubmission) -> str:
 def render_article_html(
     submission: RouteSubmission,
     *,
-    yaml_url="?download=yaml",
-    json_url="?download=json",
-    source_url="?download=source",
+    yaml_url: str = "?download=yaml",
+    json_url: str = "?download=json",
+    header_url: str = "?download=header",
+    source_url: str = "?download=source",
+    metadata_url: str = "?download=metadata",
 ) -> str:
     """Render a local reviewable article page for a submission."""
     table = render_metadata_microdata_table(submission)
     badge = verification_badge_html(submission)
     files = supplementary_files_html(
-        submission, yaml_url=yaml_url, json_url=json_url, source_url=source_url
+        submission,
+        yaml_url=yaml_url,
+        json_url=json_url,
+        source_url=source_url,
+        metadata_url=metadata_url,
     )
     report = latest_verification_report_html(submission)
     dl_yaml = html.escape(yaml_url, quote=True)
     dl_json = html.escape(json_url, quote=True)
+    has_file = not (
+        submission.connection_mode == CONNECTION_NONE or submission.intentionally_metadata_only
+    )
+    header_item = ""
+    if has_file:
+        header_item = (
+            f'<li><a class="fh-download-header" href="{html.escape(header_url, quote=True)}">'
+            "Download FH* header (file-bound)</a></li>"
+        )
+    download_note = (
+        "Generated from approved table metadata values (Tools-Python microdata round trip). "
+        "This submission has no connected file, so the export is a metadata export, not a "
+        "file-bound FH* header."
+        if not has_file
+        else "Generated from approved table metadata values (Tools-Python microdata round trip). "
+        "The FH* header download is bound to the connected file by its checksum."
+    )
     title = f"Article FH* workflow (submission {submission.pk}, {html.escape(submission.route)})"
     return f"""<!doctype html>
 <html lang="en">
@@ -308,10 +517,11 @@ def render_article_html(
     {table}
     <section class="fh-downloads" aria-label="Downloads">
       <h2>Metadata download</h2>
-      <p>Generated from approved table metadata values (Tools-Python microdata round trip). Metadata-only exports are not file-bound FH* headers.</p>
+      <p>{download_note}</p>
       <ul>
         <li><a class="fh-download-yaml" href="{dl_yaml}">Download metadata (YAML)</a></li>
         <li><a class="fh-download-json" href="{dl_json}">Download metadata (JSON)</a></li>
+        {header_item}
       </ul>
     </section>
     {files}
