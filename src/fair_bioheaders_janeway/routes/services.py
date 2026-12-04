@@ -538,6 +538,21 @@ def select_external_file(
     except external.ExternalSelectionError as exc:
         if had_selection:
             _apply_invalidation(sub, reason=f"external capture failed: {exc.kind}")
+        # Clear stale selection/capture identity so audit state cannot present a
+        # prior successful selection as current after a failed re-selection.
+        sub.external_record_id = ""
+        sub.external_record_version = ""
+        sub.external_file_name = ""
+        sub.external_file_sha256 = ""
+        sub.external_file_size_bytes = None
+        sub.external_observed_sha256 = ""
+        sub.external_observed_size_bytes = None
+        sub.source_object_id = ""
+        sub.source_revision_id = ""
+        sub.source_sha256 = ""
+        sub.source_size_bytes = None
+        sub.source_path = ""
+        sub.source_media_type = ""
         sub.external_selection_status = "error"
         sub.external_selection_detail = f"{exc.kind}: {exc.detail}"
         sub.external_download_status = "error"
@@ -548,6 +563,14 @@ def select_external_file(
         sub.approval_status = STATUS_FAIL
         sub.approval_detail = "blocked: external bytes not captured"
         sub.optional_verified_badge_status = STATUS_INVALIDATED
+        sub.external_selection_evidence = {
+            "provider": external.PROVIDER_LOCAL_FIXTURE,
+            "identifier_raw": sub.external_reference,
+            "state": "capture_failed",
+            "error_kind": exc.kind,
+            "error_detail": exc.detail,
+            "prior_selection_cleared": had_selection,
+        }
         _set_dependency_placeholders(sub, reason=f"external capture failed: {exc.kind}")
         sub.save()
         return sub
@@ -1115,7 +1138,11 @@ def publication_blockers(submission: RouteSubmission) -> list[str]:
     if submission.connection_mode in {CONNECTION_LOCAL, CONNECTION_EXTERNAL} and submission.attached_file_failure:
         blockers.append("attached_file_failure")
     if submission.connection_mode == CONNECTION_EXTERNAL and submission.external_selection_status != "selected":
-        blockers.append("external_selection_pending:#16")
+        state = submission.external_selection_status
+        if state in {"", "pending_dependency"}:
+            blockers.append("external_selection_pending:#16")
+        else:
+            blockers.append(f"external_selection_{state}:#16")
     if (
         submission.connection_mode == CONNECTION_EXTERNAL
         and submission.external_selection_status == "selected"

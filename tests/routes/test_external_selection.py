@@ -44,6 +44,7 @@ from fair_bioheaders_janeway.routes.models import RouteSubmission
 from fair_bioheaders_janeway.routes.permissions import (
     Actor,
     PERM_MANAGE_VERIFICATION,
+    PERM_SUBMIT_FORM,
     PERM_SUBMIT_HYBRID,
     PERM_SUBMIT_REFERENCE,
     RouteDisabled,
@@ -71,7 +72,7 @@ def _sha256(path: Path) -> tuple[str, int]:
 def actor_all() -> Actor:
     return Actor(
         user_id="u1",
-        permissions=frozenset({PERM_SUBMIT_REFERENCE, PERM_SUBMIT_HYBRID, PERM_MANAGE_VERIFICATION}),
+        permissions=frozenset({PERM_SUBMIT_FORM, PERM_SUBMIT_REFERENCE, PERM_SUBMIT_HYBRID, PERM_MANAGE_VERIFICATION}),
     )
 
 
@@ -183,7 +184,7 @@ if HAS_DJANGO:
                 self.assertIn("ambiguous_selection", sub.external_selection_detail)
                 self.assertEqual(sub.verification_status, STATUS_ERROR)
                 self.assertTrue(sub.attached_file_failure)
-                self.assertIn("external_selection_pending:#16", publication_blockers(sub))
+                self.assertIn("external_selection_error:#16", publication_blockers(sub))
                 # explicit selection resolves the ambiguity
                 sub = select_external_file(sub.pk, actor=actor_all(), fixture_root=str(root), selected_file="b.fa")
                 self.assertEqual(sub.external_selection_status, "selected")
@@ -328,13 +329,82 @@ if HAS_DJANGO:
                 sub = make_external_submission()
                 sub = select_external_file(sub.pk, actor=actor_all(), fixture_root=str(root))
                 self.assertIn("capture_limit_exceeded", sub.external_selection_detail)
-            # traversal in the fixture file name must not escape the fixture root
-            records[DOI_URL]["files"] = [{"name": "../escape.fa", "sha256": "0" * 64, "size_bytes": 1}]
+            # A fixture file name that actually resolves OUTSIDE the fixture root
+            # must trigger the confinement guard specifically (not merely a
+            # missing-file result).
+            records[DOI_URL]["files"] = [{"name": "../../../../escape.fa", "sha256": "0" * 64, "size_bytes": 1}]
             (root / "records.json").write_text(json.dumps(records), encoding="utf-8")
             with self._routes_on():
                 sub2 = make_external_submission()
                 sub2 = select_external_file(sub2.pk, actor=actor_all(), fixture_root=str(root))
                 self.assertIn("capture_unavailable", sub2.external_selection_detail)
+                self.assertIn("escapes the fixture root", sub2.external_selection_detail)
+            # An absolute-path name must also be confined.
+            records[DOI_URL]["files"] = [{"name": "/tmp/fhj-escape.fa", "sha256": "0" * 64, "size_bytes": 1}]
+            (root / "records.json").write_text(json.dumps(records), encoding="utf-8")
+            with self._routes_on():
+                sub3 = make_external_submission()
+                sub3 = select_external_file(sub3.pk, actor=actor_all(), fixture_root=str(root))
+                self.assertIn("escapes the fixture root", sub3.external_selection_detail)
+            # Record entry present but fixture bytes absent -> capture_unavailable.
+            records[DOI_URL]["files"] = [file_entry("ghost.fa", self.content_a)]
+            (root / "records.json").write_text(json.dumps(records), encoding="utf-8")
+            with self._routes_on():
+                sub4 = make_external_submission()
+                sub4 = select_external_file(sub4.pk, actor=actor_all(), fixture_root=str(root))
+                self.assertIn("capture_unavailable", sub4.external_selection_detail)
+                self.assertIn("not present", sub4.external_selection_detail)
+
+        def test_capture_failure_after_success_clears_stale_identity(self):
+            root = self._single_file_fixture()
+            with self._routes_on():
+                sub = make_external_submission()
+                sub = select_external_file(sub.pk, actor=actor_all(), fixture_root=str(root))
+                self.assertEqual(sub.external_selection_status, "selected")
+                self.assertTrue(sub.external_record_id)
+                # Remove the fixture bytes, then re-select: capture fails and the
+                # prior selection/capture identity must not remain as current.
+                (root / "files" / "rec-1" / "1" / "assembly.fa").unlink()
+                sub = select_external_file(sub.pk, actor=actor_all(), fixture_root=str(root))
+            self.assertEqual(sub.external_selection_status, "error")
+            self.assertIn("capture_unavailable", sub.external_selection_detail)
+            self.assertEqual(sub.external_record_id, "")
+            self.assertEqual(sub.external_file_name, "")
+            self.assertEqual(sub.external_file_sha256, "")
+            self.assertEqual(sub.external_observed_sha256, "")
+            self.assertEqual(sub.source_path, "")
+            self.assertEqual(sub.source_sha256, "")
+            self.assertEqual(sub.external_selection_evidence["state"], "capture_failed")
+            self.assertTrue(sub.external_selection_evidence["prior_selection_cleared"])
+            self.assertTrue(sub.attached_file_failure)
+            self.assertIn("external_selection_error:#16", publication_blockers(sub))
+
+        def test_selection_rejected_for_non_external_connection(self):
+            from fair_bioheaders_janeway.routes.enums import CONNECTION_LOCAL, ROUTE_FORM
+            from fair_bioheaders_janeway.routes.services import RouteServiceError
+            local = self.tmp / "local.fa"
+            local.write_bytes(self.content_a)
+            sha, size = _sha256(local)
+            with override_settings(FHJ_ENABLE_FORM_ROUTE=True):
+                sub = create_submission(
+                    actor_all(),
+                    SubmissionInput(
+                        route=ROUTE_FORM,
+                        surface="journal",
+                        host_object_id="art-2",
+                        host_revision_id="rev-1",
+                        metadata_source=METADATA_GENERATED,
+                        connection_mode=CONNECTION_LOCAL,
+                        source_path=str(local),
+                        source_object_id="local-1",
+                        source_revision_id="lrev-1",
+                        source_sha256=sha,
+                        source_size_bytes=size,
+                        generated_metadata={"genome": "Testus synthetica"},
+                    ),
+                )
+                with self.assertRaises(RouteServiceError):
+                    select_external_file(sub.pk, actor=actor_all(), fixture_root=str(self.tmp))
 
         def test_host_revision_change_preserves_selection_invalidates_evidence(self):
             root = self._single_file_fixture()

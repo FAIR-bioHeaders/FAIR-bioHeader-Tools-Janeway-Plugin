@@ -56,8 +56,11 @@ Q3b compatibility claim.
   `apply_route_disabled` keeps required blocking checks blocking.
 - **Fail-closed publication.** `publication_blockers` adds
   `external_byte_verification_not_pass:#16` when a selection exists but byte
-  identity does not pass; selection errors/unsupported states keep the
-  submission blocked.
+  identity does not pass, and a state-specific
+  `external_selection_{pending|error|unsupported}:#16` blocker otherwise.
+  Selection errors/unsupported states keep the submission blocked. A failed
+  re-selection/capture clears the prior selection/capture identity so audit
+  state never presents a stale successful selection as current.
 
 ## Explicitly unsupported / not implemented
 
@@ -79,18 +82,20 @@ with exact identity; multiple-file ambiguity and explicit resolution; missing
 selected file; version ambiguity, accession-version pinning and explicit
 version selection; version-change invalidation; archive-member unsupported
 result; byte-identity mismatch (downloaded but not byte-verified, fail-closed);
-unsupported provider/identifier; capture limit and fixture path confinement;
-host-revision preservation with invalidation; route-disable gating with record
-preservation; external detached-metadata honest unsupported dispatch;
-dispatch gating on selection/byte-verification; installed-worker verification
-of captured FH-bearing bytes plus the stale guard; hybrid form-generated
-no-badge policy.
+unsupported provider/identifier; capture limit, fixture path confinement
+(escaping relative and absolute names) and absent fixture bytes; capture
+failure after a successful selection clearing stale identity; non-external
+connection rejection; host-revision preservation with invalidation;
+route-disable gating with record preservation; external detached-metadata
+honest unsupported dispatch; dispatch gating on selection/byte-verification;
+installed-worker verification of captured FH-bearing bytes plus the stale
+guard; hybrid form-generated no-badge policy.
 
 Local run identity (supplementary; CI is authoritative): Python 3.15.2,
 Django 5.2.20, pytest 9.2.0, `fair-bioheaders` installed from Tools-Python
 commit `4b877f29222881862e7c653d8c80cb24c430cf3a` (pinned); Rust engine wheel
 not installed in the local venv (worker provenance reports the observed
-backend). Full suite: **88 passed** (including 15 new selection tests).
+backend). Full suite: **90 passed** (including 17 selection tests).
 
 ## Remaining #16 work packages
 
