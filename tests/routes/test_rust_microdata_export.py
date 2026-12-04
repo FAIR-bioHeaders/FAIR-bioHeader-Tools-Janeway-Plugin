@@ -213,6 +213,40 @@ if HAS_DJANGO:
             with pytest.raises(Exception):
                 engine.microdata_export(table, family="FHGM", format="json")
 
+        def test_microdata_embed_rust_checksum_and_raw_buffer_distinction(self):
+            # The merged embed API is available on the same installed Rust binding
+            # (not routed as the plugin `header` download, which returns existing
+            # carrier bytes / canonical rendering and would need sequence bytes).
+            engine = fair_bioheaders_tools.Engine()
+            table = render_metadata_microdata_table(make_sub())
+            assert callable(engine.microdata_embed)
+            sequence = b">chr1\nACGTACGT\n"
+            # raw-buffer digest is over exact supplied bytes (framing included),
+            # distinct from the FH checksum (combine semantics over emitted content).
+            import hashlib as _h
+
+            emb = engine.microdata_embed(table, sequence, family="FHR", container="fasta")
+            assert emb["status"] == "embedded"
+            assert emb["combined"]["checksum"]  # real combine-stamped checksum
+            assert emb["combined"]["output"]
+            assert emb["sequence_sha256"] == _h.sha256(sequence).hexdigest()
+            assert emb["sequence_sha256"] != emb["combined"]["checksum"]
+            assert emb["provenance"]["format"].startswith("embedded-")
+            assert isinstance(emb["losses"], list) and isinstance(emb["warnings"], list)
+            # emitted artifact verifies; a tampered byte fails
+            ok = engine.verify(emb["combined"]["output"], container="fasta")
+            assert ok.valid
+            tampered = bytearray(emb["combined"]["output"]); tampered[-1] ^= 1
+            assert not engine.verify(bytes(tampered), container="fasta").valid
+            # a metadata container cannot be embedded (nothing to bind a checksum
+            # to); refused, never a fabricated checksum. `sequence` is required
+            # (no artifact without supplied bytes); an empty buffer is a caller
+            # input, not a synthesized checksum source.
+            with pytest.raises(Exception):
+                engine.microdata_embed(table, b"x", family="FHR", container="metadata-yaml")
+            with pytest.raises(Exception):
+                engine.microdata_embed(table, b"x", family="FHR", container="auto")
+
         def test_unsupported_format_refused(self):
             sub = make_sub()
             with pytest.raises(ArticleRenderError):
