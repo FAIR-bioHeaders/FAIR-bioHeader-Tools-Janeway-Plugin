@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -22,6 +23,33 @@ except Exception:
 def pytest_configure(config):
     config.addinivalue_line("markers", "contract: pure contract tests (no installed backend required)")
     config.addinivalue_line("markers", "integration: installed Tools-Python/engine integration tests")
+    config.addinivalue_line("markers", "django_db: django database access")
+
+    # Configure Django for route integration tests (bounded #15 slice).
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tests.dj_settings")
+    try:
+        import django
+        from django.conf import settings
+        if not settings.configured:
+            settings.configure(
+                SECRET_KEY="test-secret-not-for-production",
+                INSTALLED_APPS=[
+                    "django.contrib.contenttypes",
+                    "django.contrib.auth",
+                    "fair_bioheaders_janeway.routes.apps.FHJRoutesConfig",
+                ],
+                DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+                USE_TZ=True,
+                DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+                FHJ_ENABLE_FORM_ROUTE=False,
+                FHJ_ENABLE_REFERENCE_ROUTE=False,
+                FHJ_ENABLE_HYBRID_ROUTE=False,
+            )
+        django.setup()
+    except Exception:
+        # Allow contract-only environments without Django installed.
+        pass
+
 
 
 def _sha512_256(text: str) -> str:
