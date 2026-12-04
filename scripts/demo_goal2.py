@@ -10,6 +10,7 @@ No external network. No Q3b/production claim. No #16 external-byte verification.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from html.parser import HTMLParser
@@ -190,6 +191,16 @@ def main(out_dir: str):
     )
     s3 = dispatch_verification(s3.pk, actor=actor, timeout_s=120.0)
     write_page(s3, "scenario3-embedded-after-verification")
+
+    if os.environ.get("FHR_REQUIRE_ENGINE") == "1":
+        from bioheaders import _engine
+
+        if not _engine.active():
+            raise RuntimeError("Required Rust backend is not active in demo process")
+        for submission in (s2, s3):
+            record = submission.verification_records.order_by("-created_at").first()
+            if not record.result_json["provenance"]["engine"]["active"]:
+                raise RuntimeError("Required Rust backend was not active in worker")
 
     manifest = {
         "scenario1": {

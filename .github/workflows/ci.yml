@@ -95,6 +95,9 @@ jobs:
           fi
 
       - name: Exercise offline demo against installed plugin
+        env:
+          BIOHEADERS_ENGINE: rust
+          FHR_REQUIRE_ENGINE: "1"
         run: |
           cd /tmp
           /tmp/fbh-ci-env/bin/python "$GITHUB_WORKSPACE/scripts/demo_goal2.py" /tmp/fhj-goal2-ci

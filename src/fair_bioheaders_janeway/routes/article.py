@@ -22,6 +22,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from bioheaders import extensions
 from bioheaders import fhr as fhr_class
 
 from .enums import (
@@ -77,13 +78,27 @@ def _fhr_from_metadata(metadata: dict[str, Any]) -> fhr_class:
     return fhr_class(**metadata)
 
 
+def _table_values(submission):
+    """One shared microdata round trip defines both visible and exported values."""
+    try:
+        metadata = _approved_metadata(submission)
+        microdata = _fhr_from_metadata(metadata).output_microdata()
+        if not isinstance(microdata, str) or "itemscope" not in microdata:
+            raise ArticleRenderError("Tools-Python did not return HTML microdata")
+        parsed = fhr_class()
+        parsed.input_microdata(microdata)
+        values = json.loads(parsed.output_json())
+        warning = extensions.left_out_message(metadata, "microdata")
+        return microdata, parsed, values, warning
+    except ArticleRenderError:
+        raise
+    except Exception as exc:
+        raise ArticleRenderError("Shared metadata conversion failed") from exc
+
+
 def render_metadata_microdata_table(submission: RouteSubmission) -> str:
     """Render always-present HTML microdata table using Tools-Python."""
-    metadata = _approved_metadata(submission)
-    obj = _fhr_from_metadata(metadata)
-    microdata = obj.output_microdata()
-    if not isinstance(microdata, str) or "itemscope" not in microdata:
-        raise ArticleRenderError("Tools-Python did not return HTML microdata")
+    microdata, parsed, metadata, warning = _table_values(submission)
     # Keep the shared machine representation intact, with a labeled human table.
     rows = "".join(
         '<tr><th scope="row">'
@@ -99,6 +114,11 @@ def render_metadata_microdata_table(submission: RouteSubmission) -> str:
         '<div class="fh-metadata-table" data-fh-approved-revision="'
         + html.escape(submission.host_revision_id)
         + '">'
+        + (
+            '<p class="fh-export-warning">' + html.escape(warning) + "</p>"
+            if warning
+            else ""
+        )
         + "<div hidden>"
         + microdata
         + "</div>"
@@ -117,29 +137,19 @@ def build_download_artifact(submission: RouteSubmission, fmt: str) -> DownloadAr
     microdata produced for the approved values (Tools-Python round trip), not by
     scraping visible table text.
     """
-    metadata = _approved_metadata(submission)
-    source = _fhr_from_metadata(metadata)
-    microdata = source.output_microdata()
-    parsed = fhr_class()
-    parsed.input_microdata(microdata)
-
-    if fmt == "yaml":
-        content = parsed.output_yaml().encode("utf-8")
-        return DownloadArtifact(
-            filename=f"fh-metadata-submission-{submission.pk}.yaml",
-            media_type="application/yaml",
-            content=content,
-            label="Download metadata (YAML)",
-        )
-    if fmt == "json":
-        content = parsed.output_json().encode("utf-8")
-        return DownloadArtifact(
-            filename=f"fh-metadata-submission-{submission.pk}.json",
-            media_type="application/json",
-            content=content,
-            label="Download metadata (JSON)",
-        )
-    raise ArticleRenderError(f"unsupported download format: {fmt}")
+    if fmt not in {"yaml", "json"}:
+        raise ArticleRenderError(f"unsupported download format: {fmt}")
+    _, parsed, _, _ = _table_values(submission)
+    try:
+        content = getattr(parsed, f"output_{fmt}")().encode("utf-8")
+    except Exception as exc:
+        raise ArticleRenderError("Shared metadata serialization failed") from exc
+    return DownloadArtifact(
+        filename=f"fh-metadata-submission-{submission.pk}.{fmt}",
+        media_type=f"application/{fmt}",
+        content=content,
+        label=f"Download metadata ({fmt.upper()})",
+    )
 
 
 def verification_badge_html(submission: RouteSubmission) -> str:
@@ -239,6 +249,9 @@ def latest_verification_report_html(submission: RouteSubmission) -> str:
         detail = html.escape(str(layer.get("detail", "")))
         rows.append(f"<tr><td>{name}</td><td>{status}</td><td>{detail}</td></tr>")
     body = "".join(rows) or "<tr><td colspan='3'>No layer details.</td></tr>"
+    provenance = html.escape(
+        json.dumps(result.get("provenance") or {}, indent=2, default=str)
+    )
     return (
         '<section id="fh-verification-report" class="fh-report"><h2>Verification report</h2>'
         f"<p>Current submission verification: <strong>{html.escape(submission.verification_status)}</strong></p>"
@@ -247,6 +260,9 @@ def latest_verification_report_html(submission: RouteSubmission) -> str:
         f"recorded at {html.escape(record.created_at.isoformat())}; stale at completion={record.stale}.</p>"
         f'<p>Recorded source SHA-256: <code>{html.escape(record.source_sha256 or "not recorded")}</code>; '
         f'context SHA-256: <code>{html.escape(record.context_sha256 or "not recorded")}</code>.</p>'
+        f"<p>Recorded worker contract: <code>{html.escape(record.contract_version)}</code>.</p>"
+        "<details><summary>Recorded tool and schema provenance</summary>"
+        f"<pre>{provenance}</pre></details>"
         "<p>The layer results below belong to that recorded run, not necessarily the current submission.</p>"
         "<table><thead><tr><th>Layer</th><th>Status</th><th>Detail</th></tr></thead>"
         f"<tbody>{body}</tbody></table></section>"

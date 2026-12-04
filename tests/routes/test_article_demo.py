@@ -462,6 +462,8 @@ if HAS_DJANGO:
             sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
             self.assertEqual(sub.verification_status, STATUS_PASS)
             record = sub.verification_records.latest("created_at")
+            record.result_json["provenance"]["escape_control"] = "<script>"
+            record.save(update_fields=["result_json"])
             sub = apply_metadata_change(sub.pk, actor=actor(), generated_metadata=META)
             page = render_article_html(sub)
             self.assertIn(
@@ -471,6 +473,11 @@ if HAS_DJANGO:
             self.assertIn("stale at completion=False", page)
             self.assertIn(record.source_sha256, page)
             self.assertIn(record.created_at.isoformat(), page)
+            self.assertIn("Recorded tool and schema provenance", page)
+            self.assertIn("worker_contract_version", page)
+            self.assertIn("schema_provenance", page)
+            self.assertIn("&lt;script&gt;", page)
+            self.assertNotIn("<script>", page)
             self.assertNotIn(">(verified)<", page)
 
         @override_settings(FHJ_DEMO_MAX_SOURCE_BYTES=1)
@@ -478,3 +485,58 @@ if HAS_DJANGO:
             sub, _ = self.embedded_submission()
             with self.assertRaises(ArticleRenderError):
                 render_article_html(sub)
+
+        def test_extension_omission_is_disclosed_and_table_matches_download(self):
+            import json
+
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="extensions",
+                    host_revision_id="r1",
+                    metadata_source=METADATA_GENERATED,
+                    connection_mode=CONNECTION_NONE,
+                    generated_metadata=META
+                    | {"x-demo": {"private": "not in the microdata format"}},
+                ),
+            )
+            page = render_article_html(sub)
+            document = json.loads(build_download_artifact(sub, "json").content)
+            self.assertIn(
+                "extension fields are not written to HTML microdata: x-demo", page
+            )
+            self.assertNotIn('<th scope="row">x-demo</th>', page)
+            self.assertNotIn("x-demo", document)
+            self.assertNotIn("not in the microdata format", page)
+            for key in document:
+                self.assertIn('<th scope="row">' + key + "</th>", page)
+
+        @override_settings(FHJ_ENABLE_ARTICLE_DEMO=True)
+        def test_shared_export_failure_becomes_controlled_http_error(self):
+            from django.test import RequestFactory
+            from types import SimpleNamespace
+            from fair_bioheaders_janeway.routes.views import article_demo
+
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="malformed",
+                    host_revision_id="r1",
+                    metadata_source=METADATA_GENERATED,
+                    connection_mode=CONNECTION_NONE,
+                    generated_metadata=META
+                    | {"schema": "https://w3id.org/fair-bioheaders/fhp/v0.6.0"},
+                ),
+            )
+            for suffix in ("", "?download=yaml", "?download=json"):
+                request = RequestFactory().get("/article/" + str(sub.pk) + "/" + suffix)
+                request.user = SimpleNamespace(
+                    is_authenticated=True, has_perm=lambda *a: True
+                )
+                response = article_demo(request, sub.pk)
+                self.assertEqual(response.status_code, 400)
+                self.assertNotIn(b"Traceback", response.content)

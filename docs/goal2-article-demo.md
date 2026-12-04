@@ -58,6 +58,10 @@ object-level check; a global permission alone does not grant access to another
 submission. A host authentication/authorization backend is required. This is
 an evidence preview, not a public article publication endpoint, and pending
 approval does not make it public. Rendering helpers are internal trusted calls.
+The host must populate `source_path` from server-controlled attachment storage;
+it must never accept a user-supplied filesystem path. This local demo is not a
+storage sandbox. Production storage lookup/root enforcement belongs to the
+host integration under #15, before enabling this preview on a deployment.
 
 `?download=source` serves the selected attachment through the same authorization
 checks. It returns an identity-checked snapshot with a generic attachment name,
