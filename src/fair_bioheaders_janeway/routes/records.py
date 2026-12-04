@@ -97,6 +97,19 @@ def carrier_kind(path: str | Path) -> str:
         raise RecordError(f"shared code cannot classify {Path(path).name}: {exc}") from exc
 
 
+def kind_for_filename(filename: str) -> str:
+    """Return the shared kind for a stored attachment's filename.
+
+    The filename is the one the host recorded when it ingested the
+    attachment, so the classification cannot be changed by a later submission
+    value.
+    """
+    try:
+        return cli.file_format(filename)
+    except Exception as exc:
+        raise RecordError(f"shared code cannot classify the attachment {filename!r}: {exc}") from exc
+
+
 def metadata_kind(path: str | Path) -> str:
     """Return the shared metadata-document kind for a file ('yaml', 'json')."""
     kind = carrier_kind(path)

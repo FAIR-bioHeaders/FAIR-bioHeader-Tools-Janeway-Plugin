@@ -34,6 +34,10 @@ download acceptance remain separate dependencies with honest pending/unsupported
 - Disabling a route or disconnecting a file preserves existing submissions and does not bypass
   required failing checks (fail-closed).
 - Honest pending/unsupported states for #16 external selection and #17 table/download.
+- A host-owned attachment boundary: connected files, detached metadata documents and context
+  files are addressed by a storage reference that the host store resolves server-side; a
+  submission value can no longer name a filesystem path. See
+  [attachment-boundary.md](attachment-boundary.md).
 
 ## Not claimed / remaining dependencies
 
@@ -42,8 +46,9 @@ download acceptance remain separate dependencies with honest pending/unsupported
 - **#17** HTML microdata table and table-derived metadata/header download. Table/download
   fields are explicit `pending_dependency:#17` / invalidated; no download acceptance claimed.
 - **#3** publication hook/approval UI/end-to-end Janeway integration.
-- Q3b production compatibility, production storage adapters, complete article insertion,
-  DOI registration, or deployment.
+- The production storage adapter: the local slice ships a local attachment adapter and a
+  documented store contract; a Janeway deployment supplies its own store.
+- Q3b production compatibility, complete article insertion, DOI registration, or deployment.
 
 ## Installed dependency identity (local test run)
 

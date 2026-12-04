@@ -43,9 +43,9 @@ from fair_bioheaders_janeway.routes.services import (
 )
 
 try:
-    from conftest import make_valid_fhr_fasta
+    from conftest import make_valid_fhr_fasta, register_attachment, replace_attachment
 except Exception:  # pragma: no cover
-    from tests.conftest import make_valid_fhr_fasta
+    from tests.conftest import make_valid_fhr_fasta, register_attachment, replace_attachment
 
 
 def _sha256(path: Path) -> tuple[str, int]:
@@ -116,7 +116,7 @@ if HAS_DJANGO:
             self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
             src = td / "data.fhr.fa"
             make_valid_fhr_fasta(src)
-            sha, size = _sha256(src)
+            owner, ref, attachment = register_attachment(src, actor_id="u1", host_object_id="a2")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -126,12 +126,10 @@ if HAS_DJANGO:
                     host_revision_id="r1",
                     metadata_source=METADATA_SUPPLIED,
                     connection_mode=CONNECTION_LOCAL,
-                    source_path=str(src),
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
                     source_object_id="f2",
                     source_revision_id="fr1",
-                    source_sha256=sha,
-                    source_size_bytes=size,
-                    source_media_type="text/plain",
                     generated_metadata=META | {"genome": "Separate metadata and data"},
                 ),
             )
@@ -158,7 +156,7 @@ if HAS_DJANGO:
             self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
             src = td / "embedded.fhr.fa"
             make_valid_fhr_fasta(src)
-            sha, size = _sha256(src)
+            owner, ref, attachment = register_attachment(src, actor_id="u1", host_object_id="a3")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -168,12 +166,10 @@ if HAS_DJANGO:
                     host_revision_id="r1",
                     metadata_source=METADATA_EMBEDDED,
                     connection_mode=CONNECTION_LOCAL,
-                    source_path=str(src),
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
                     source_object_id="f3",
                     source_revision_id="fr1",
-                    source_sha256=sha,
-                    source_size_bytes=size,
-                    source_media_type="text/plain",
                     generated_metadata=META | {"genome": "Embedded header and data"},
                 ),
             )
@@ -232,7 +228,7 @@ if HAS_DJANGO:
             self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
             src = td / "embedded.fhr.fa"
             make_valid_fhr_fasta(src)
-            sha, size = _sha256(src)
+            owner, ref, attachment = register_attachment(src, actor_id="u1", host_object_id="a6")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -242,12 +238,10 @@ if HAS_DJANGO:
                     host_revision_id="r1",
                     metadata_source=METADATA_GENERATED,
                     connection_mode=CONNECTION_LOCAL,
-                    source_path=str(src),
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
                     source_object_id="f6",
                     source_revision_id="fr1",
-                    source_sha256=sha,
-                    source_size_bytes=size,
-                    source_media_type="text/plain",
                     generated_metadata=META,
                 ),
             )
@@ -336,7 +330,7 @@ if HAS_DJANGO:
             td = self.enterContext(tempfile.TemporaryDirectory())
             src = Path(td) / "private-source.fhr.fa"
             make_valid_fhr_fasta(src)
-            sha, size = _sha256(src)
+            owner, ref, _attachment = register_attachment(src, actor_id="u1", host_object_id="embedded")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -346,15 +340,14 @@ if HAS_DJANGO:
                     host_revision_id="r1",
                     metadata_source=METADATA_EMBEDDED,
                     connection_mode=CONNECTION_LOCAL,
-                    source_path=str(src),
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
                     source_object_id="private-file",
                     source_revision_id="fr1",
-                    source_sha256=sha,
-                    source_size_bytes=size,
                     generated_metadata=metadata,
                 ),
             )
-            return sub, src
+            return sub, src, owner, ref
 
         def test_embedded_metadata_comes_from_selected_source_not_duplicate_payload(
             self,
@@ -362,7 +355,7 @@ if HAS_DJANGO:
             import json
 
             for replacement in (None, META):
-                sub, src = self.embedded_submission(replacement)
+                sub, src, owner, ref = self.embedded_submission(replacement)
                 document = json.loads(build_download_artifact(sub, "json").content)
                 self.assertEqual(document["genome"], "Testus synthetica")
                 self.assertEqual(document["taxon"]["name"], "Testus synthetica")
@@ -372,14 +365,18 @@ if HAS_DJANGO:
                 self.assertNotIn(str(src), page)
                 self.assertNotIn("file://", page)
                 self.assertIn('href="?download=source"', page)
-                src.write_bytes(src.read_bytes() + b"changed")
+                # Replacing the stored attachment is detected: the submission
+                # stays bound to the bytes it captured.
+                changed = src.parent / "changed.fhr.fa"
+                make_valid_fhr_fasta(changed, genome="Replacedus")
+                replace_attachment(owner, ref, changed, actor_id="u1")
                 with self.assertRaises(ArticleRenderError):
                     build_download_artifact(sub, "json")
 
         def test_metadata_fields_have_accessible_labels_and_preserve_microdata(self):
             from html.parser import HTMLParser
 
-            sub, _ = self.embedded_submission()
+            sub, _src, _owner, _ref = self.embedded_submission()
 
             class TableParser(HTMLParser):
                 def __init__(self):
@@ -412,7 +409,7 @@ if HAS_DJANGO:
             from types import SimpleNamespace
             from fair_bioheaders_janeway.routes.views import article_demo
 
-            sub, src = self.embedded_submission()
+            sub, src, _owner, _ref = self.embedded_submission()
             factory = RequestFactory()
             for suffix in ("", "?download=yaml", "?download=json", "?download=source"):
                 request = factory.get("/article/" + str(sub.pk) + "/" + suffix)
@@ -442,7 +439,9 @@ if HAS_DJANGO:
                     self.assertNotIn(str(src).encode(), response.content)
                 response.close()
             # The authorized attachment download also rejects an altered revision.
-            src.write_bytes(src.read_bytes() + b"changed")
+            changed = src.parent / "changed.fhr.fa"
+            make_valid_fhr_fasta(changed, genome="Replacedus")
+            replace_attachment(_owner, _ref, changed, actor_id="u1")
             request = factory.get("/article/" + str(sub.pk) + "/?download=source")
             request.user = SimpleNamespace(
                 is_authenticated=True, has_perm=lambda *a: True
@@ -461,7 +460,7 @@ if HAS_DJANGO:
         def test_historical_pass_is_not_presented_as_current_after_invalidation(self):
             from fair_bioheaders_janeway.routes.services import apply_metadata_change
 
-            sub, _ = self.embedded_submission()
+            sub, _src, _owner, _ref = self.embedded_submission()
             sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
             self.assertEqual(sub.verification_status, STATUS_PASS)
             record = sub.verification_records.latest("created_at")
@@ -485,7 +484,7 @@ if HAS_DJANGO:
 
         @override_settings(FHJ_DEMO_MAX_SOURCE_BYTES=1)
         def test_embedded_source_limit_fails_closed(self):
-            sub, _ = self.embedded_submission()
+            sub, _src, _owner, _ref = self.embedded_submission()
             with self.assertRaises(ArticleRenderError):
                 render_article_html(sub)
 
@@ -581,11 +580,15 @@ if HAS_DJANGO:
                 fhr_class(**self.values).output_yaml(), encoding="utf-8"
             )
 
-        def detached_submission(self, document=None, source=None):
+        def detached_submission(self, document=None, source=None, owner=None):
             source = source or self.raw
             document = document or self.document
-            sha, size = _sha256(source)
-            return create_submission(
+            owner = owner or register_attachment(source, actor_id="u1", host_object_id="detached")[0]
+            ref = register_attachment(source, owner=owner, actor_id="u1", host_object_id="detached")[1]
+            document_ref = register_attachment(
+                document, owner=owner, actor_id="u1", host_object_id="detached"
+            )[1]
+            submission = create_submission(
                 actor(),
                 SubmissionInput(
                     route=ROUTE_FORM,
@@ -594,20 +597,19 @@ if HAS_DJANGO:
                     host_revision_id="r1",
                     metadata_source=METADATA_SUPPLIED,
                     connection_mode=CONNECTION_LOCAL,
-                    source_path=str(source),
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
                     source_object_id="file",
                     source_revision_id="fr1",
-                    source_sha256=sha,
-                    source_size_bytes=size,
-                    source_media_type="text/plain",
-                    metadata_path=str(document),
+                    metadata_attachment_ref=document_ref,
                     metadata_object_id="metadata",
                     metadata_revision_id="mr1",
                 ),
             )
+            return submission, owner, ref, document_ref
 
         def test_detached_document_is_verified_against_the_connected_data(self):
-            sub = self.detached_submission()
+            sub, _owner, _ref, _doc = self.detached_submission()
             before = render_article_html(sub)
             self.assertNotIn(">(verified)<", before)
             self.assertIn("Detached metadata document", before)
@@ -627,7 +629,7 @@ if HAS_DJANGO:
             other["checksum"] = "A" * 43 + "="
             wrong = self.td / "wrong-metadata.yaml"
             wrong.write_text(fhr_class(**other).output_yaml(), encoding="utf-8")
-            sub = self.detached_submission(document=wrong)
+            sub, _owner, _ref, _doc = self.detached_submission(document=wrong)
             sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
             self.assertEqual(sub.verification_status, STATUS_FAIL)
             html = render_article_html(sub)
@@ -637,7 +639,7 @@ if HAS_DJANGO:
         def test_tampered_data_breaks_the_detached_correspondence(self):
             tampered = self.td / "tampered-data.fasta"
             tampered.write_bytes(self.raw.read_bytes().replace(b"ACGTACGT", b"ACGTACGA"))
-            sub = self.detached_submission(source=tampered)
+            sub, _owner, _ref, _doc = self.detached_submission(source=tampered)
             sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
             self.assertEqual(sub.verification_status, STATUS_FAIL)
             self.assertNotIn(">(verified)<", render_article_html(sub))
@@ -647,16 +649,19 @@ if HAS_DJANGO:
                 apply_detached_metadata_change,
             )
 
-            sub = self.detached_submission()
+            sub, _owner, _ref, _doc = self.detached_submission()
             sub = dispatch_verification(sub.pk, actor=actor(), timeout_s=120.0)
             self.assertEqual(sub.verification_status, STATUS_PASS)
 
             replacement = self.td / "replacement-metadata.yaml"
             replacement.write_bytes(self.document.read_bytes())
+            replacement_ref = register_attachment(
+                replacement, owner=_owner, actor_id="u1", host_object_id="detached"
+            )[1]
             sub = apply_detached_metadata_change(
                 sub.pk,
                 actor=actor(),
-                new_metadata_path=str(replacement),
+                new_metadata_attachment_ref=replacement_ref,
                 new_metadata_object_id="metadata",
                 new_metadata_revision_id="mr2",
             )
@@ -666,7 +671,7 @@ if HAS_DJANGO:
         def test_rendered_table_is_the_machine_readable_microdata(self):
             from bioheaders import fhr as fhr_class
 
-            sub = self.detached_submission()
+            sub, _owner, _ref, _doc = self.detached_submission()
             table = render_metadata_microdata_table(sub)
             parsed = fhr_class()
             parsed.input_microdata(table)
@@ -680,7 +685,7 @@ if HAS_DJANGO:
         def test_file_bound_header_download_matches_the_connected_file(self):
             from bioheaders import fhr as fhr_class
 
-            sub = self.detached_submission()
+            sub, _owner, _ref, _doc = self.detached_submission()
             artifact = build_download_artifact(sub, "header")
             self.assertEqual(
                 artifact.content,
@@ -689,7 +694,7 @@ if HAS_DJANGO:
             self.assertEqual(artifact.media_type, "text/plain")
 
         def test_embedded_header_download_is_the_carrier_bytes(self):
-            sha, size = _sha256(self.carrier)
+            owner, ref, attachment = register_attachment(self.carrier, actor_id="u1", host_object_id="embedded")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -699,12 +704,10 @@ if HAS_DJANGO:
                     host_revision_id="r1",
                     metadata_source=METADATA_EMBEDDED,
                     connection_mode=CONNECTION_LOCAL,
-                    source_path=str(self.carrier),
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
                     source_object_id="file",
                     source_revision_id="fr1",
-                    source_sha256=sha,
-                    source_size_bytes=size,
-                    source_media_type="text/plain",
                 ),
             )
             artifact = build_download_artifact(sub, "header")
@@ -733,7 +736,7 @@ if HAS_DJANGO:
                 build_download_artifact(sub, "header")
 
         def test_page_exposes_no_local_path_and_no_file_url(self):
-            sub = self.detached_submission()
+            sub, _owner, _ref, _doc = self.detached_submission()
             page = render_article_html(sub)
             self.assertNotIn("file://", page)
             self.assertNotIn(str(self.td), page)
@@ -744,7 +747,7 @@ if HAS_DJANGO:
         def test_supplied_payload_that_contradicts_the_file_is_disclosed(self):
             # The connected file is the verified revision; a payload that
             # disagrees with it is not displayed as the approved values.
-            sha, size = _sha256(self.carrier)
+            owner, ref, attachment = register_attachment(self.carrier, actor_id="u1", host_object_id="contradiction")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -754,12 +757,10 @@ if HAS_DJANGO:
                     host_revision_id="r1",
                     metadata_source=METADATA_SUPPLIED,
                     connection_mode=CONNECTION_LOCAL,
-                    source_path=str(self.carrier),
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
                     source_object_id="file",
                     source_revision_id="fr1",
-                    source_sha256=sha,
-                    source_size_bytes=size,
-                    source_media_type="text/plain",
                     generated_metadata=META | {"genome": "Payload that is not in the file"},
                 ),
             )
@@ -784,7 +785,7 @@ if HAS_DJANGO:
             self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
             raw = td / "data.fasta"
             raw.write_bytes(b">chr1\nACGTACGT\n")
-            sha, size = _sha256(raw)
+            owner, ref, attachment = register_attachment(raw, actor_id="u1", host_object_id="payload")
             sub = create_submission(
                 actor(),
                 SubmissionInput(
@@ -794,12 +795,10 @@ if HAS_DJANGO:
                     host_revision_id="r1",
                     metadata_source=METADATA_SUPPLIED,
                     connection_mode=CONNECTION_LOCAL,
-                    source_path=str(raw),
+                    attachment_owner=owner,
+                    source_attachment_ref=ref,
                     source_object_id="file",
                     source_revision_id="fr1",
-                    source_sha256=sha,
-                    source_size_bytes=size,
-                    source_media_type="text/plain",
                     generated_metadata=META,
                 ),
             )

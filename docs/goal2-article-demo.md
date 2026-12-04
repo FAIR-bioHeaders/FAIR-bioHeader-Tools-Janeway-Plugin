@@ -82,6 +82,13 @@ fails if a saved page points at a missing or non-relative artifact.
 - The article page and every download require an authenticated account with the
   evidence-viewing permission. Sequential submission ids are not access
   control, and connected files are served only for the captured revision.
+- Connected files, detached metadata documents and context files are addressed
+  by a **host attachment reference**, not by a path. The host-owned store
+  resolves the reference server-side, and the submission stays bound to the
+  bytes it captured. See [attachment-boundary.md](attachment-boundary.md).
+- The attachment boundary is a local adapter with a documented contract. A
+  Janeway deployment supplies its own store; the plugin's adapter is not
+  production storage.
 - The detached metadata check (`fair-bioheaders-janeway-detached-check/1`) runs
   the shared toolkit in the plugin process, because the connected data file of a
   detached submission carries no FH* header for the worker subprocess to check.

@@ -63,9 +63,9 @@ from fair_bioheaders_janeway.routes.services import (
     select_external_file,
 )
 try:
-    from conftest import make_valid_fhr_fasta
+    from conftest import make_valid_fhr_fasta, register_attachment
 except Exception:  # pragma: no cover
-    from tests.conftest import make_valid_fhr_fasta
+    from tests.conftest import make_valid_fhr_fasta, register_attachment
 
 
 def _sha256(path: Path) -> tuple[str, int]:
@@ -435,7 +435,7 @@ if HAS_DJANGO:
                 with self.assertRaises(RouteServiceError):
                     apply_source_change(
                         sub.pk, actor=actor_all(),
-                        new_source_path=str(self.tmp / "other.fa"),
+                        new_source_attachment_ref="other.fa",
                         new_source_object_id="other", new_source_revision_id="other-rev",
                     )
                 refreshed = RouteSubmission.objects.get(pk=sub.pk)
@@ -460,7 +460,9 @@ if HAS_DJANGO:
         def test_selection_rejected_for_non_external_connection(self):
             local = self.tmp / "local.fa"
             local.write_bytes(self.content_a)
-            sha, size = _sha256(local)
+            owner, ref, _attachment = register_attachment(
+                local, actor_id="u1", host_object_id="art-2"
+            )
             with override_settings(FHJ_ENABLE_FORM_ROUTE=True):
                 sub = create_submission(
                     actor_all(),
@@ -471,11 +473,10 @@ if HAS_DJANGO:
                         host_revision_id="rev-1",
                         metadata_source=METADATA_GENERATED,
                         connection_mode=CONNECTION_LOCAL,
-                        source_path=str(local),
+                        attachment_owner=owner,
+                        source_attachment_ref=ref,
                         source_object_id="local-1",
                         source_revision_id="lrev-1",
-                        source_sha256=sha,
-                        source_size_bytes=size,
                         generated_metadata={"genome": "Testus synthetica"},
                     ),
                 )
@@ -518,14 +519,15 @@ if HAS_DJANGO:
             root = self._single_file_fixture()
             meta = self.tmp / "meta.yaml"
             meta.write_text("genome: Testus synthetica\n", encoding="utf-8")
-            msha, msize = _sha256(meta)
             with self._routes_on():
+                owner, meta_ref, _meta_attachment = register_attachment(
+                    meta, actor_id="u1", host_object_id="art-1"
+                )
                 sub = make_external_submission(
-                    metadata_path=str(meta),
+                    attachment_owner=owner,
+                    metadata_attachment_ref=meta_ref,
                     metadata_object_id="meta-1",
                     metadata_revision_id="mrev-1",
-                    metadata_sha256=msha,
-                    metadata_size_bytes=msize,
                 )
                 sub = select_external_file(sub.pk, actor=actor_all(), fixture_root=str(root))
                 sub = dispatch_verification(sub.pk, actor=actor_all())

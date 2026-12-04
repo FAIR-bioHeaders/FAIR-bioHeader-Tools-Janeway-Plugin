@@ -1,9 +1,11 @@
 # MPL-2.0
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,82 @@ try:
 except Exception:
     if str(SRC) not in sys.path:
         sys.path.insert(0, str(SRC))
+
+
+# A session-scoped host attachment root for the tests. The host store keeps
+# attachments under this directory; no test may read a path outside it.
+ATTACHMENT_ROOT = tempfile.TemporaryDirectory(prefix="fhj-attachments-")
+atexit.register(ATTACHMENT_ROOT.cleanup)
+
+
+def register_attachment(
+    path,
+    *,
+    owner=None,
+    reference=None,
+    actor_id="u1",
+    media_type="",
+    host_object_id="",
+    surface="journal",
+):
+    """Register a file with the host attachment store.
+
+    This is the host's ingestion step: the bytes are copied into the
+    server-controlled store and the plugin is given only the namespace and the
+    reference. Tests use it in place of handing the plugin a filesystem path.
+    The host identity of the submission is part of the registration, so a
+    namespace cannot be reused for another submission.
+    """
+    from fair_bioheaders_janeway.routes.storage import (
+        get_attachment_store,
+        host_submission_key,
+    )
+
+    store = get_attachment_store()
+    owner = owner or store.new_owner()
+    name = Path(path).name
+    reference = reference or name
+    attachment = store.register(
+        owner=owner,
+        reference=reference,
+        actor_id=actor_id,
+        submission_key=host_submission_key(surface, host_object_id or "test-submission"),
+        upload_path=str(path),
+        filename=name,
+        media_type=media_type,
+    )
+    return owner, reference, attachment
+
+
+def replace_attachment(
+    owner,
+    reference,
+    path,
+    *,
+    actor_id="u1",
+    host_object_id="",
+    surface="journal",
+):
+    """Replace the bytes stored under an existing reference.
+
+    This is how a host replaces an attachment revision. The submission stays
+    bound to the bytes it captured, so the replacement must be detected. The
+    replacement keeps the host submission the attachment was registered for.
+    """
+    from fair_bioheaders_janeway.routes.storage import (
+        get_attachment_store,
+        host_submission_key,
+    )
+
+    store = get_attachment_store()
+    return store.register(
+        owner=owner,
+        reference=reference,
+        actor_id=actor_id,
+        submission_key=host_submission_key(surface, host_object_id or "test-submission"),
+        upload_path=str(path),
+        filename=Path(path).name,
+    )
 
 
 def pytest_configure(config):
@@ -49,6 +127,7 @@ def pytest_configure(config):
                 FHJ_ENABLE_FORM_ROUTE=False,
                 FHJ_ENABLE_REFERENCE_ROUTE=False,
                 FHJ_ENABLE_HYBRID_ROUTE=False,
+                FHJ_ATTACHMENT_ROOT=ATTACHMENT_ROOT.name,
             )
         django.setup()
     except Exception:

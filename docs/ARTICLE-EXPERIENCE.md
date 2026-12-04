@@ -139,6 +139,12 @@ disconnecting/hiding/turning off a route must not silently bypass a required
 failing check (fail-closed). Source/header/context/form-metadata changes
 invalidate affected jobs, approvals, and table/download evidence.
 
+**Attachments:** a connected file, a detached metadata document and a context
+file are addressed by a host attachment reference; the host-owned store
+resolves it server-side and the submission stays bound to the bytes it
+captured. A submission value cannot name a filesystem path
+(see [attachment-boundary.md](attachment-boundary.md)).
+
 **Requires qualification:** this is local-slice behavior with native tests
 (see [route-integration-slice.md](route-integration-slice.md)); behavior in an
 actual Janeway deployment, with real editorial workflows and storage, still
@@ -176,7 +182,9 @@ accepted profile artifacts are preserved unchanged.
 | Independent route settings + server-side enforcement/permissions, provenance normalization, metadata-only distinction, form-generated no-badge rule, invalidation, fail-closed route disable | Exists today (local slice) | [route-integration-slice.md](route-integration-slice.md), PR #18 |
 | Article microdata table + table-derived download | Intended; `pending_dependency:#17` | [#17](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/17), [Tools #244](https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools/issues/244) |
 | Exact external DOI/INSDC file/version selection + byte verification | Intended; `pending_dependency:#16` | [#16](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/16) |
-| Publication hooks, approval UI, badge/report links, complete-article insertion, production storage | Intended; requires qualification | [#2](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/2), [#3](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/3) |
+| Publication hooks, approval UI, badge/report links, complete-article insertion | Intended; requires qualification | [#2](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/2), [#3](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/3) |
+| Host-owned attachment boundary (storage references resolved server-side, namespace/revision/actor bound) | Exists today (local slice, local adapter + documented store contract) | [attachment-boundary.md](attachment-boundary.md) |
+| Production storage (Janeway file storage adapter, retention, backup, deployment) | Intended; requires qualification | [#3](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/3) |
 | Janeway installation, supported runtime matrix, Q3b production compatibility, staging pilot, release | Not available; separate gates | [#1](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/1), [#4](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/4), [#5](https://github.com/FAIR-bioHeaders/FAIR-bioHeader-Tools-Janeway-Plugin/issues/5) |
 
 Local install/test commands for the slices are in the [README](../README.md)
