@@ -28,10 +28,11 @@ from .enums import (
     CONNECTION_EXTERNAL,
     CONNECTION_LOCAL,
     CONNECTION_NONE,
-    METADATA_GENERATED,
+    METADATA_EMBEDDED,
     STATUS_PASS,
 )
-from .models import FHVerificationRecord, RouteSubmission
+from .models import RouteSubmission
+from .source import SourceUnavailable, source_snapshot
 
 
 class ArticleRenderError(ValueError):
@@ -49,13 +50,25 @@ class DownloadArtifact:
 def _approved_metadata(submission: RouteSubmission) -> dict[str, Any]:
     """Return approved metadata values for table/download.
 
-    For this bounded demo, metadata is taken from the submission's stored
-    generated/supplied metadata payload (approved values). A real Janeway
+    Embedded metadata is extracted from an identity-checked source snapshot.
+    Otherwise use the stored generated/supplied payload. A real Janeway
     integration would bind this to the approved revision/publication context.
     """
+    if submission.metadata_source == METADATA_EMBEDDED:
+        try:
+            with source_snapshot(submission) as source:
+                obj = fhr_class()
+                obj.input_fasta(source)
+                return json.loads(obj.output_json())
+        except (SourceUnavailable, ValueError, TypeError) as exc:
+            raise ArticleRenderError(
+                "Cannot extract metadata from the selected embedded FASTA revision"
+            ) from exc
     md = submission.generated_metadata
     if not isinstance(md, dict) or not md:
-        raise ArticleRenderError("no approved metadata values available for table/download")
+        raise ArticleRenderError(
+            "no approved metadata values available for table/download"
+        )
     return md
 
 
@@ -71,15 +84,29 @@ def render_metadata_microdata_table(submission: RouteSubmission) -> str:
     microdata = obj.output_microdata()
     if not isinstance(microdata, str) or "itemscope" not in microdata:
         raise ArticleRenderError("Tools-Python did not return HTML microdata")
-    # Wrap in a labeled, always-present table container.
+    # Keep the shared machine representation intact, with a labeled human table.
+    rows = "".join(
+        '<tr><th scope="row">'
+        + html.escape(str(key))
+        + "</th><td>"
+        + html.escape(json.dumps(value, ensure_ascii=False))
+        + "</td></tr>"
+        for key, value in metadata.items()
+    )
     return (
         '<section class="fh-metadata" aria-label="FAIR bioHeaders metadata">'
-        '<h2>FAIR bioHeaders metadata</h2>'
+        "<h2>FAIR bioHeaders metadata</h2>"
         '<div class="fh-metadata-table" data-fh-approved-revision="'
         + html.escape(submission.host_revision_id)
         + '">'
+        + "<div hidden>"
         + microdata
-        + "</div></section>"
+        + "</div>"
+        + "<table><caption>FH metadata fields</caption><thead><tr>"
+        + '<th scope="col">Field</th><th scope="col">Value</th></tr></thead>'
+        + "<tbody>"
+        + rows
+        + "</tbody></table></div></section>"
     )
 
 
@@ -122,11 +149,17 @@ def verification_badge_html(submission: RouteSubmission) -> str:
     Form-generated metadata cannot be presented as verified by file-only checks;
     the service enforces this fail-closed.
     """
-    if submission.connection_mode == CONNECTION_NONE or submission.intentionally_metadata_only:
+    if (
+        submission.connection_mode == CONNECTION_NONE
+        or submission.intentionally_metadata_only
+    ):
         return '<p class="fh-verification fh-verification-none">No data verification badge (metadata-only submission).</p>'
 
     # Only a real byte-level verification PASS may show the muted verified link.
-    if submission.verification_status == STATUS_PASS and not submission.is_form_generated:
+    if (
+        submission.verification_status == STATUS_PASS
+        and not submission.is_form_generated
+    ):
         return (
             '<p class="fh-verification fh-verification-pass">'
             '<a class="fh-verified-link muted" href="#fh-verification-report">(verified)</a>'
@@ -144,32 +177,52 @@ def verification_badge_html(submission: RouteSubmission) -> str:
     )
 
 
-def supplementary_files_html(submission: RouteSubmission) -> str:
+def supplementary_files_html(
+    submission: RouteSubmission,
+    *,
+    yaml_url="?download=yaml",
+    json_url="?download=json",
+    source_url="?download=source",
+) -> str:
     links: list[str] = []
     if submission.connection_mode in {CONNECTION_LOCAL, CONNECTION_EXTERNAL} and (
-        submission.source_path or submission.source_object_id or submission.external_reference
+        submission.source_path
+        or submission.source_object_id
+        or submission.external_reference
     ):
-        label = "Connected data file" if submission.metadata_source != "embedded" else "Connected FH* data file (embedded header + data)"
-        name = submission.source_path.rsplit("/", 1)[-1] if submission.source_path else (submission.external_reference or submission.source_object_id)
-        href = "#fh-source-file" if not submission.source_path else "file://" + html.escape(submission.source_path)
-        links.append(
-            f'<li><a class="fh-supplementary-file" href="{href}">{html.escape(label)}: {html.escape(name)}</a></li>'
+        label = (
+            "Connected data file"
+            if submission.metadata_source != "embedded"
+            else "Connected FH* data file (embedded header + data)"
         )
+        # Never expose a server path or imply that an unselected external file is downloadable.
+        if submission.connection_mode == CONNECTION_LOCAL:
+            links.append(
+                f'<li><a class="fh-supplementary-file" href="{html.escape(source_url, quote=True)}">{html.escape(label)}</a></li>'
+            )
+        else:
+            links.append(
+                "<li>External file selection pending (#16); no download available.</li>"
+            )
+
     # Separate metadata and data: when metadata is supplied/generated separately and a local file is connected,
     # show the metadata export as a supplementary metadata file too.
-    if submission.connection_mode == CONNECTION_LOCAL and submission.metadata_source != "embedded":
+    if (
+        submission.connection_mode == CONNECTION_LOCAL
+        and submission.metadata_source != "embedded"
+    ):
         links.append(
-            '<li><a class="fh-supplementary-metadata" href="?download=yaml">Metadata (YAML, approved values)</a></li>'
+            f'<li><a class="fh-supplementary-metadata" href="{html.escape(yaml_url, quote=True)}">Metadata (YAML, approved values)</a></li>'
         )
         links.append(
-            '<li><a class="fh-supplementary-metadata-json" href="?download=json">Metadata (JSON, approved values)</a></li>'
+            f'<li><a class="fh-supplementary-metadata-json" href="{html.escape(json_url, quote=True)}">Metadata (JSON, approved values)</a></li>'
         )
 
     if not links:
         return '<section class="fh-supplementary" aria-label="Supplementary files"><h2>Supplementary files</h2><p>No connected data file.</p></section>'
     return (
         '<section class="fh-supplementary" aria-label="Supplementary files">'
-        '<h2>Supplementary files</h2><ul>' + "".join(links) + "</ul></section>"
+        "<h2>Supplementary files</h2><ul>" + "".join(links) + "</ul></section>"
     )
 
 
@@ -188,26 +241,34 @@ def latest_verification_report_html(submission: RouteSubmission) -> str:
     body = "".join(rows) or "<tr><td colspan='3'>No layer details.</td></tr>"
     return (
         '<section id="fh-verification-report" class="fh-report"><h2>Verification report</h2>'
-        f'<p>Current submission verification: <strong>{html.escape(submission.verification_status)}</strong></p>'
+        f"<p>Current submission verification: <strong>{html.escape(submission.verification_status)}</strong></p>"
         f'<p>{html.escape(submission.verification_detail or "")}</p>'
-        f'<p>Latest recorded worker run (historical snapshot): <strong>{html.escape(record.overall)}</strong>; '
-        f'recorded at {html.escape(record.created_at.isoformat())}; stale at completion={record.stale}.</p>'
+        f"<p>Latest recorded worker run (historical snapshot): <strong>{html.escape(record.overall)}</strong>; "
+        f"recorded at {html.escape(record.created_at.isoformat())}; stale at completion={record.stale}.</p>"
         f'<p>Recorded source SHA-256: <code>{html.escape(record.source_sha256 or "not recorded")}</code>; '
         f'context SHA-256: <code>{html.escape(record.context_sha256 or "not recorded")}</code>.</p>'
-        '<p>The layer results below belong to that recorded run, not necessarily the current submission.</p>'
-        '<table><thead><tr><th>Layer</th><th>Status</th><th>Detail</th></tr></thead>'
+        "<p>The layer results below belong to that recorded run, not necessarily the current submission.</p>"
+        "<table><thead><tr><th>Layer</th><th>Status</th><th>Detail</th></tr></thead>"
         f"<tbody>{body}</tbody></table></section>"
     )
 
 
-def render_article_html(submission: RouteSubmission) -> str:
+def render_article_html(
+    submission: RouteSubmission,
+    *,
+    yaml_url="?download=yaml",
+    json_url="?download=json",
+    source_url="?download=source",
+) -> str:
     """Render a local reviewable article page for a submission."""
     table = render_metadata_microdata_table(submission)
     badge = verification_badge_html(submission)
-    files = supplementary_files_html(submission)
+    files = supplementary_files_html(
+        submission, yaml_url=yaml_url, json_url=json_url, source_url=source_url
+    )
     report = latest_verification_report_html(submission)
-    dl_yaml = f"?download=yaml"
-    dl_json = f"?download=json"
+    dl_yaml = html.escape(yaml_url, quote=True)
+    dl_json = html.escape(json_url, quote=True)
     title = f"Article FH* workflow (submission {submission.pk}, {html.escape(submission.route)})"
     return f"""<!doctype html>
 <html lang="en">

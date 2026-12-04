@@ -94,6 +94,11 @@ jobs:
             exit 1
           fi
 
+      - name: Exercise offline demo against installed plugin
+        run: |
+          cd /tmp
+          /tmp/fbh-ci-env/bin/python "$GITHUB_WORKSPACE/scripts/demo_goal2.py" /tmp/fhj-goal2-ci
+
       - name: Run installed-backend integration tests outside source checkout
         env:
           BIOHEADERS_ENGINE: rust

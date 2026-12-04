@@ -41,6 +41,37 @@ PYTHONPATH=src .venv/bin/python scripts/demo_goal2.py /tmp/fhj-goal2-demo
 
 Artifacts are written to the output directory (`manifest.json` + scenario HTML/YAML/JSON).
 
+Every saved scenario page uses relative links to retained YAML/JSON artifacts;
+connected scenarios also link to `embedded.fhr.fa` in that directory. The script
+checks every non-fragment link for a nonempty local target. The checked-in
+`examples/goal2-embedded.fhr.fa` is the synthetic fixture produced by the existing
+test helper, retained here so the demo does not import test internals. It is not
+a biological dataset or an independently verified attribution record.
+
+## HTTP access and selected revisions
+
+The demo endpoint is disabled unless `FHJ_ENABLE_ARTICLE_DEMO=True`. When enabled,
+the host must provide an authenticated `request.user` whose
+`has_perm("fhj_view_evidence")` and
+`has_perm("fhj_view_evidence", submission)` both succeed. The latter is an
+object-level check; a global permission alone does not grant access to another
+submission. A host authentication/authorization backend is required. This is
+an evidence preview, not a public article publication endpoint, and pending
+approval does not make it public. Rendering helpers are internal trusted calls.
+
+`?download=source` serves the selected attachment through the same authorization
+checks. It returns an identity-checked snapshot with a generic attachment name,
+never a `file://` link or server path. Changed/missing revisions fail closed.
+Snapshots are bounded by `FHJ_DEMO_MAX_SOURCE_BYTES` (default 64 MiB) for this
+local demo; this is not large-genome production storage infrastructure.
+
+For embedded FASTA submissions, metadata is extracted through Tools-Python
+from that snapshot, not from `generated_metadata`. This demo does not introduce
+embedded gzip/GFA/GFF3 parsing support. The labeled field/value table preserves
+the shared microdata representation. Historical worker outcomes, completion-time
+staleness, timestamp and recorded digests are shown separately from current
+submission status; invalidation removes the current verified badge.
+
 ## Boundaries
 
 - Reuses Tools-Python (`fair-bioheaders`) as the Janeway-facing adapter surface;

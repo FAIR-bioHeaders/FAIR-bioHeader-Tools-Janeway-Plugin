@@ -1,0 +1,32 @@
+;~schema: https://w3id.org/fair-bioheaders/fhr/v0.8.0
+;~checksum: Xv1n735jZSxMrREFMoeQGepFcl+LdJtYdtd+cVkPm4U=
+;~schemaVersion: '2.1'
+;~genome: Testus synthetica
+;~genomeSynonym:
+;~- TSYN1
+;~taxon:
+;~  name: Testus synthetica
+;~  uri: https://identifiers.org/taxonomy:0001
+;~version: '1'
+;~metadataAuthor:
+;~- name: Test Author
+;~  uri: https://orcid.org/0000-0002-1825-0097
+;~assemblyAuthor:
+;~- name: Test Assembler
+;~dateCreated: '2026-11-30'
+;~masking: not-masked
+;~vitalStats:
+;~  N50: 8
+;~  L50: 1
+;~  L90: 1
+;~  totalBasePairs: 8
+;~  numberContigs: 1
+;~  numberScaffolds: 1
+;~  N90: 8
+;~  scaffoldN50: 8
+;~  scaffoldN90: 8
+;~  scaffoldL50: 1
+;~  scaffoldL90: 1
+;~  gcContent: 50.0
+>chr1
+ACGTACGT
