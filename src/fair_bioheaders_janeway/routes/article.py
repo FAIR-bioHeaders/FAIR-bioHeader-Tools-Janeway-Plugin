@@ -97,11 +97,13 @@ def _embedded_values(submission: RouteSubmission, *, required: bool = True) -> d
             kind = records.carrier_kind(submission.source_path)
             record = records.read_record_stream(snapshot, kind)
             values = records.record_values(record)
-    except SourceUnavailable as exc:
-        raise ArticleRenderError(str(exc)) from exc
-    except records.RecordError as exc:
-        raise ArticleRenderError(str(exc)) from exc
     except Exception as exc:
+        if not required:
+            # The connected file may carry no FH* header of its own; that is not
+            # an error when the approved values come from somewhere else.
+            return {}
+        if isinstance(exc, (SourceUnavailable, records.RecordError)):
+            raise ArticleRenderError(str(exc)) from exc
         raise ArticleRenderError(
             "Cannot extract metadata from the selected embedded revision"
         ) from exc

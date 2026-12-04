@@ -767,3 +767,42 @@ if HAS_DJANGO:
             self.assertNotIn("Payload that is not in the file", page)
             self.assertIn("Testus synthetica", page)
             self.assertIn("differs from it", page)
+
+    @override_settings(
+        FHJ_ENABLE_FORM_ROUTE=True,
+        FHJ_ENABLE_REFERENCE_ROUTE=True,
+        FHJ_ENABLE_HYBRID_ROUTE=False,
+    )
+    class SuppliedPayloadWithoutDocumentTests(TestCase):
+        """A supplied payload with a connected file that carries no FH* header."""
+
+        def test_payload_is_used_when_the_connected_file_has_no_header(self):
+            import tempfile
+            import shutil
+
+            td = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
+            raw = td / "data.fasta"
+            raw.write_bytes(b">chr1\nACGTACGT\n")
+            sha, size = _sha256(raw)
+            sub = create_submission(
+                actor(),
+                SubmissionInput(
+                    route=ROUTE_FORM,
+                    surface="journal",
+                    host_object_id="payload",
+                    host_revision_id="r1",
+                    metadata_source=METADATA_SUPPLIED,
+                    connection_mode=CONNECTION_LOCAL,
+                    source_path=str(raw),
+                    source_object_id="file",
+                    source_revision_id="fr1",
+                    source_sha256=sha,
+                    source_size_bytes=size,
+                    source_media_type="text/plain",
+                    generated_metadata=META,
+                ),
+            )
+            page = render_article_html(sub)
+            self.assertIn('<th scope="row">genome</th>', page)
+            self.assertIn("Demo genome", page)
