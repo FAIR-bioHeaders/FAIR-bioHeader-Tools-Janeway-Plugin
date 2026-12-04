@@ -22,8 +22,15 @@ to bytes inside a server-controlled root.
 
 The byte identity (`sha256`, size) is captured **from the store** when the
 submission is created, not from the submission values, so a submission cannot
-claim bytes it did not attach. The resolved path is never stored, never
-rendered and never returned to a client.
+claim bytes it did not attach. The resolved path is never rendered and never
+returned to a client.
+
+The submission model keeps no path for a local connected file: it stores the
+reference and the identity. One path column remains, `source_path`, and it
+holds only the host-managed capture locator of an *externally selected* file
+(the #16 slice): the plugin writes it when it captures the selected bytes, and
+no submission value can set it. The local connected-file route never reads
+it.
 
 ## The store contract
 
@@ -104,9 +111,11 @@ storage integration.
   of an attachment (`source_object_id`, `source_revision_id`) and to map the
   plugin's permission codenames to its roles.
 - The external-data route (#16, owned by Veronica) is **not** implemented here.
-  When that slice lands, an externally selected file must enter the same
-  boundary: the host registers the selected bytes and passes a reference, so
-  the plugin never resolves a DOI/INSDC identifier to a path itself.
+  The #16 slice that landed on `main` captures the selected bytes into a
+  host-managed capture directory and keeps that locator in `source_path`; it
+  is host-written and host-controlled, not a submission value. Folding that
+  capture into the attachment store as well would give both routes one
+  boundary; that is a follow-up for the #16 owner, not a change made here.
 - Nothing here is evidence of production compatibility, Q3b acceptance, a
   release or a deployment.
 
