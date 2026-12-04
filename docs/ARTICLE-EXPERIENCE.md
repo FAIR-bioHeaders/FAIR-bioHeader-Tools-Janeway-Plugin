@@ -89,9 +89,12 @@ selection depends on #16.
 
 **Intended:** a muted, readable **“(verified)”** link appears **only after
 successful byte-level verification** of the selected file, and opens the
-relevant verification report. It is never shown for form-generated metadata
-(no file verification report exists for it), and its absence never softens a
-required check. Failed required checks block publication.
+relevant verification report. It is never shown for form-generated metadata —
+an intentional display policy, not a claim that no report exists: a connected
+file (including the hybrid route's external data) can have its own
+verification report while the form-generated metadata still gets no badge.
+The badge's absence never softens a required check. Failed required checks
+block publication.
 
 **Exists today (local slice):** the bounded worker produces revision-bound
 verification results/reports locally (schema validity and exact-file checksum
