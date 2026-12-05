@@ -2,12 +2,12 @@
 # Verify + install the PUBLISHED fair-bioheaders-tools engine as a BINARY-ONLY
 # wheel with one valid sha256 for the exact wheel. Propagates manifest/download
 # failures; rejects missing/duplicate/mismatched digests before install.
-# No sdist, no source build, no silent fallback. Args: WHEEL_VERSION OUTDIR [PIP]
+# No sdist, no source build, no silent fallback. Args: WHEEL_VERSION OUTDIR [PYTHON]
 set -euo pipefail
 
 VER="${1:?engine version required}"
 OUTDIR="${2:?outdir required}"
-PIP="${3:-python -m pip}"
+PYTHON="${3:-python}"
 ENGINE="fair-bioheaders-tools"
 BASE_URL="https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools/releases/download/core-v${VER}"
 
@@ -20,7 +20,7 @@ fi
 [ -s "$OUTDIR/SHA256SUMS" ] || { echo "FATAL: SHA256SUMS empty" >&2; exit 1; }
 
 # BINARY-ONLY download of the exact engine wheel (no sdist, no source)
-if ! $PIP download "$ENGINE==$VER" --no-deps --only-binary :all: -d "$OUTDIR"; then
+if ! "$PYTHON" -m pip download "$ENGINE==$VER" --no-deps --only-binary :all: -d "$OUTDIR"; then
   echo "FATAL: binary-only engine download failed for $ENGINE==$VER" >&2
   exit 1
 fi
@@ -39,5 +39,5 @@ NAME="$(basename "$WHL")"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bash "$SCRIPT_DIR/check_wheel_sha256.sh" "$WHL" "$OUTDIR/SHA256SUMS"
 # BINARY-ONLY install; no sdist/source; no silent fallback
-$PIP install --only-binary :all: --no-deps "$WHL"
+"$PYTHON" -m pip install --only-binary :all: --no-deps "$WHL"
 echo "ENGINE_INSTALLED=$WHL"

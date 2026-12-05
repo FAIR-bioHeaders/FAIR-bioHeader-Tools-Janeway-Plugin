@@ -61,6 +61,7 @@ python -m pip install "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/
 # exactly one wheel-basename entry + valid sha256; reject missing/mismatched.
 # Runnable OUTSIDE any checkout. Uses the shipped, reproducible script:
 scripts/verify_engine_wheel.sh 0.5.0 /tmp/eng python
+# (3rd arg = python interpreter; uses `python -m pip`; or run `python -m pip install ...` per CI)
 # which executes check_wheel_sha256.sh. No sdist, no source engine, no fallback.
 # plugin as a WHEEL (not source tree), then tests:
 python -m pip install --upgrade pip build
