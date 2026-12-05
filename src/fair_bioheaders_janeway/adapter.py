@@ -457,6 +457,17 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
     # captured attachment bytes (host-owned storage); digest = checked sha256
     upload_path = getattr(carrier, "self", None) or getattr(carrier, "file", None) or getattr(carrier, "path", None)
     upload_path = str(upload_path or "")
+    if not upload_path:
+        # Janeway core.File: resolve uuid_filename under MEDIA_ROOT
+        uuid_name = getattr(carrier, "uuid_filename", "") or ""
+        if uuid_name:
+            import os
+            from django.conf import settings
+            candidate = os.path.join(getattr(settings, "MEDIA_ROOT", ""), uuid_name)
+            if os.path.isfile(candidate):
+                upload_path = candidate
+            elif os.path.isfile(uuid_name):
+                upload_path = uuid_name
     source_filename = getattr(carrier, "original_filename", "") or getattr(carrier, "name", "") or "artifact"
     data = None
     for attr in ("file",):
@@ -478,9 +489,9 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
 
     surface = kw.get("surface", "journal")
     host_object_id = f"janeway-article-{article_id}"
-    owner = kw.get("owner") or host_submission_key(surface, host_object_id)
     key = host_submission_key(surface, host_object_id)
     store = get_attachment_store()
+    owner = kw.get("owner") or store.new_owner()  # server-generated namespace token
 
     # immutable captured attachment revision + checked digest
     reference = f"janeway-article-{article_id}-{sha256[:16]}"
