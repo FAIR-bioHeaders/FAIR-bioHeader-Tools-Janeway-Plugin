@@ -27,7 +27,7 @@ fi
 
 NAME=""
 shopt -s nullglob
-wheels=( "$OUTDIR"/"$ENGINE"-"$VER"-*.whl )
+wheels=( "$OUTDIR"/"${ENGINE//-/_}"-"$VER"-*.whl )
 if [ "${#wheels[@]}" -ne 1 ]; then
   echo "FATAL: expected exactly one engine wheel, got ${#wheels[@]}: ${wheels[*]:-none}" >&2
   exit 1
