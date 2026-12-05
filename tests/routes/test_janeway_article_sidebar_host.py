@@ -19,17 +19,15 @@ django = pytest.importorskip("django")
 def _setup_django():
     import django
     from django.conf import settings
-    if not settings.configured:
-        import os
-        os.environ.setdefault("JANEWAY_SETTINGS_MODULE", "janeway_victoria_settings")
-        # Janeway loader (don't reconfigure if already configured by manage test)
+    if settings.configured:
         try:
-            from utils import load_janeway_settings
-            load_janeway_settings()
+            django.setup(); return
         except Exception:
-            django.setup()
-    else:
-        django.setup()
+            return
+    import os
+    os.environ.setdefault("JANEWAY_SETTINGS_MODULE", "janeway_victoria_settings")
+    from utils import load_janeway_settings
+    load_janeway_settings()
 
 # Requires real Janeway host + PostgreSQL + my plugin registered + FHJ_ATTACHMENT_ROOT + engine.
 pytestmark = pytest.mark.skipif(
@@ -39,6 +37,11 @@ pytestmark = pytest.mark.skipif(
 def test_hook_renders_not_nothing_and_roundtrip(tmp_path):
     _setup_django()
     from submission.models import Article, STAGE_PUBLISHED
+    import core.plugin_loader as pl
+    try:
+        pl.load("plugins", "plugins")
+    except Exception:
+        pass
     from django.utils import timezone
     from core import models as core_models
     from django.contrib.auth import get_user_model
