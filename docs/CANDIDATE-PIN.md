@@ -54,11 +54,16 @@ python3 -m venv .venv
 python -m pip install --upgrade pip
 # exact compatible ABI 0.5 toolkit revision (source candidate, NOT published toolkit)
 python -m pip install "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@598d3a90e993ba9253ac7744524a04b970110f55"
-# PUBLISHED engine wheel; verify before use (sha256 vs release SHA256SUMS)
+# PUBLISHED engine wheel; DOWNLOAD FIRST, then verify sha256 vs release SHA256SUMS
+# BEFORE install (fails the invocation on mismatch; not comments):
 python -m pip download "fair-bioheaders-tools==0.5.0" --no-deps -d /tmp/eng
-python -m pip install /tmp/eng/fair_bioheaders_tools-0.5.0-*.whl   # or pip install "fair-bioheaders-tools==0.5.0"
-# verify published artifact integrity (fails the run on mismatch):
-#   sha256sum /tmp/eng/*.whl  &&  compare against release SHA256SUMS
+ENGWHL=$(ls /tmp/eng/fair_bioheaders_tools-0.5.0-*.whl)
+curl -sL https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools/releases/download/core-v0.5.0/SHA256SUMS -o /tmp/eng/SHA256SUMS
+NAME=$(basename "$ENGWHL")
+EXPECT=$(grep -F "$NAME" /tmp/eng/SHA256SUMS | awk '{print $1}')
+OBSERVED=$(sha256sum "$ENGWHL" | awk '{print $1}')
+test -n "$EXPECT" && test "$EXPECT" = "$OBSERVED" || { echo "engine sha256 mismatch" >&2; exit 1; }
+python -m pip install "$ENGWHL"   # or pip install "fair-bioheaders-tools==0.5.0" (still verify per above)
 # plugin as a WHEEL (not source tree), then tests:
 python -m pip install --upgrade pip build
 python -m build --wheel --outdir dist <plugin-checkout>@<commit>

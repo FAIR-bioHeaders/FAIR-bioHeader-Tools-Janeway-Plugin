@@ -200,6 +200,6 @@ jobs:
           out=$(mktemp)
           # real installed consumer checks; no source checkout on PYTHONPATH
           /tmp/fbh-candidate/bin/python -m pytest tests/routes/test_rust_microdata_export.py tests/routes/test_article_demo.py -q -ra 2>&1 | tee "$out"
-          # nonempty required tests; nothing skipped counts as pass
-          ! grep -Eq "no tests ran|collected 0|[0-9]+ skipped|SKIPPED" "$out"
-          grep -Eq "[0-9]+ passed" "$out"
+          # nonempty required tests; nothing skipped counts as pass (explicit, not `!` which set -e ignores)
+          if grep -Eq "no tests ran|collected 0|[0-9]+ skipped|SKIPPED" "$out"; then echo "skipped/no tests in required check" >&2; exit 1; fi
+          if ! grep -Eq "[0-9]+ passed" "$out"; then echo "no passed tests in required check" >&2; exit 1; fi
