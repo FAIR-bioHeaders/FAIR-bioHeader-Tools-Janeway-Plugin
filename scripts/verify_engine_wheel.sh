@@ -9,6 +9,7 @@ VER="${1:?engine version required}"
 OUTDIR="${2:?outdir required}"
 PYTHON="${3:-python}"
 ENGINE="fair-bioheaders-tools"
+WHEEL_NAME="fair_bioheaders_tools"
 BASE_URL="https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools/releases/download/core-v${VER}"
 
 mkdir -p "$OUTDIR"
@@ -27,7 +28,7 @@ fi
 
 NAME=""
 shopt -s nullglob
-wheels=( "$OUTDIR"/"$ENGINE"-"$VER"-*.whl )
+wheels=( "$OUTDIR"/"$WHEEL_NAME"-"$VER"-*.whl )
 if [ "${#wheels[@]}" -ne 1 ]; then
   echo "FATAL: expected exactly one engine wheel, got ${#wheels[@]}: ${wheels[*]:-none}" >&2
   exit 1
