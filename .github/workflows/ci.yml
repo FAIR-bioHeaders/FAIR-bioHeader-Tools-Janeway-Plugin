@@ -40,9 +40,10 @@ jobs:
           # `fair-bioheaders` @ Tools-Python 598d3a9 (`_engine.REQUIRED_ABI=0.5`);
           # published `fair-bioheaders` 0.14.0 lacks `_engine`. No Rust needed.
           # Install before the plugin wheel so pip satisfies it with published 0.5.0.
+          # binary-only PUBLISHED engine; source toolkit candidate separate
+          /tmp/fbh-ci-env/bin/python -m pip install --only-binary :all: "fair-bioheaders-tools==0.5.0"
           /tmp/fbh-ci-env/bin/python -m pip install \
             "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@598d3a90e993ba9253ac7744524a04b970110f55" \
-            "fair-bioheaders-tools==0.5.0" \
             "pytest>=7,<10" \
             "Django>=4.2,<6.0" \
             "pytest-django>=4.8,<5"
@@ -154,20 +155,9 @@ jobs:
           /tmp/fbh-candidate/bin/python -m pip install \
             "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@598d3a90e993ba9253ac7744524a04b970110f55" \
             "Django>=4.2,<6.0" "pytest>=7,<10" "pytest-django>=4.8,<5"
-          # PUBLISHED engine wheel; download + verify artifact integrity before install
-          mkdir -p /tmp/eng
-          /tmp/fbh-candidate/bin/python -m pip download "fair-bioheaders-tools==0.5.0" --no-deps -d /tmp/eng
-          ENGWHL=$(ls /tmp/eng/fair_bioheaders_tools-0.5.0-*.whl)
-          echo "ENGINE WHEEL: $ENGWHL"
-          sha256sum "$ENGWHL" | tee /tmp/eng/observed.sha256
-          # verify against published release SHA256SUMS (fail on mismatch)
-          curl -sL https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools/releases/download/core-v0.5.0/SHA256SUMS -o /tmp/eng/SHA256SUMS
-          NAME=$(basename "$ENGWHL")
-          EXPECT=$(grep -F "$NAME" /tmp/eng/SHA256SUMS | awk '{print $1}')
-          OBSERVED=$(sha256sum "$ENGWHL" | awk '{print $1}')
-          echo "expected=$EXPECT observed=$OBSERVED"
-          test -n "$EXPECT" && test "$EXPECT" = "$OBSERVED"
-          /tmp/fbh-candidate/bin/python -m pip install "$ENGWHL"
+          # PUBLISHED engine wheel; BINARY-ONLY; verify sha256 vs release SHA256SUMS;
+          # propagate manifest/download failures; reject missing/duplicate/mismatched digests before install.
+          bash "$GITHUB_WORKSPACE/scripts/verify_engine_wheel.sh" 0.5.0 /tmp/eng /tmp/fbh-candidate/bin/python
           # plugin as a WHEEL; no source-tree imports
           /tmp/fbh-candidate/bin/python -m pip install dist/fair_bioheaders_janeway-*.whl --no-deps
 
