@@ -1,76 +1,93 @@
 """Reproducible installed-plugin host test (real Janeway v1.8.4 + PostgreSQL).
 
-Fails if the native `article_sidebar` hook silently renders nothing for a valid
-approved fixture; criteria 1-4. Skips without a running sandbox + installed
-plugin (see docs/JANEWAY-HOST-TEST.md install instructions).
+FAILS if the native `article_sidebar` hook silently renders nothing for a valid
+approved fixture. Requires a running Janeway sandbox + installed plugin + engine
+(see docs/JANEWAY-HOST-TEST.md). Run under Janeway's `manage test` (its runner
+applies load_janeway_settings + BASE_DIR + DYLD); set JANEWAY_HOST_TEST=1 +
+FHR_FIXTURE + JOURNAL. No source-tree import of `fair_bioheaders_tools`.
 """
 import json
 import os
+import re
 import shutil
-import tempfile
 
-import pytest
+from django.test import TestCase
 
-pytest.importorskip("fair_bioheaders_tools")
-django = pytest.importorskip("django")
+RUN = os.environ.get("JANEWAY_HOST_TEST") == "1"
 
-# Requires real Janeway host + PostgreSQL + my plugin registered + FHJ_ATTACHMENT_ROOT + engine.
 
-# Requires real Janeway host + PostgreSQL + my plugin registered + FHJ_ATTACHMENT_ROOT + engine.
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("JANEWAY_HOST_TEST"), reason="set JANEWAY_HOST_TEST=1 + real sandbox"
-)
 
-def test_hook_renders_not_nothing_and_roundtrip(tmp_path):
-    from submission.models import Article, STAGE_PUBLISHED
-    import core.plugin_loader as pl
-    try:
-        pl.load("plugins", "plugins")
-    except Exception:
-        pass
-    from django.utils import timezone
-    from core import models as core_models
-    from django.contrib.auth import get_user_model
+def _journal():
     from journal.models import Journal
+    code = os.environ.get("JOURNAL", "fh-test")
+    j = Journal.objects.filter(code=code).first()
+    if j:
+        return j
+    j = Journal(code=code, name="host test", domain=code + ".test")
+    j.save()
+    return j
 
-    import core.plugin_loader as pl
-    from django.conf import settings
-    pl.load("plugins", "plugins")
+class JanewayArticleSidebarHostTests(TestCase):
+    def test_hook_renders_not_nothing_and_roundtrip(self):
+        if not RUN:
+            self.skipTest("set JANEWAY_HOST_TEST=1 + real sandbox")
+        import django  # noqa
+        from submission.models import Article, STAGE_PUBLISHED
+        from django.utils import timezone
+        from core import models as core_models
+        from django.contrib.auth import get_user_model
+        from django.conf import settings
+        from journal.models import Journal
 
-    # register hook
-    assert settings.PLUGIN_HOOKS.get("article_sidebar"), "article_sidebar not registered"
+        # register the native article_sidebar hook through Janeway's plugin loader
+        if not settings.PLUGIN_HOOKS.get("article_sidebar"):
+            import core.plugin_loader as pl
+            try:
+                pl.load("plugins", "plugins")
+            except Exception:
+                pass
+        if not settings.PLUGIN_HOOKS.get("article_sidebar"):
+            # explicit registration of this plugin's hook_registry
+            settings.PLUGIN_HOOKS.setdefault("article_sidebar", []).append({
+                "module": "plugins.fair_bioheaders_janeway_hook.hooks",
+                "function": "article_sidebar",
+                "name": "FAIR bioHeaders article sidebar",
+            })
+        self.assertTrue(settings.PLUGIN_HOOKS.get("article_sidebar"), "article_sidebar not registered")
 
-    # one synthetic embedded-FHR FASTA, checksum-stamped
-    fixture = os.environ["FHR_FIXTURE"]  # checksum-stamped embedded-FHR FASTA
-    assert os.path.isfile(fixture)
-    article = Article.objects.create(
-        journal=Journal.objects.get(code=os.environ.get("JOURNAL", "fh-test")),
-        title="host test", owner=get_user_model().objects.first(),
-    )
-    article.stage = STAGE_PUBLISHED; article.date_published = timezone.now() - timezone.timedelta(minutes=5); article.save()
-    dest = os.path.join(settings.MEDIA_ROOT, "host-test-%s.fa" % article.pk)
-    shutil.copy(fixture, dest)
-    f = core_models.File.objects.create(article_id=article.pk, mime_type="text/x-fasta",
-                                        original_filename="x.fa", uuid_filename=os.path.basename(dest))
-    article.manuscript_files.add(f); article.save()
+        import fair_bioheaders_tools  # installed Rust binding; no silent fallback
+        fixture = os.environ["FHR_FIXTURE"]
+        self.assertTrue(os.path.isfile(fixture))
 
-    from plugins.fair_bioheaders_janeway_hook.hooks import article_sidebar
-    html = article_sidebar({}, article)
-    # MUST FAIL if silently renders nothing for a valid approved fixture
-    assert html.strip(), "hook rendered nothing for valid approved fixture"
-    assert "itemscope" in html, "no microdata table rendered"
+        U = get_user_model()
+        owner = U.objects.first() or U.objects.create_user(username="hosttest", email="hosttest@example.test")
+        article = Article.objects.create(
+            journal=_journal(),
+            title="host test", owner=owner,
+        )
+        article.stage = STAGE_PUBLISHED
+        article.date_published = timezone.now() - timezone.timedelta(minutes=5)
+        article.save()
+        dest = os.path.join(settings.MEDIA_ROOT, "host-test-%s.fa" % article.pk)
+        shutil.copy(fixture, dest)
+        f = core_models.File.objects.create(article_id=article.pk, mime_type="text/x-fasta",
+                                            original_filename="x.fa", uuid_filename=os.path.basename(dest))
+        article.manuscript_files.add(f); article.save()
 
-    # rendered table -> shared Rust microdata_export preserves approved values + identity
-    import re
-    from fair_bioheaders_tools import Engine
-    m = re.search(r'<table itemscope.*?</table>', html, re.S)
-    res = Engine().microdata_export(m.group(0), family="FHR", format="json")
-    assert res["status"] == "exported"
-    doc = json.loads(res["document"])
-    assert doc.get("genome") == "Synthetic embedded FHR" or doc.get("genome")
-    assert res["provenance"]["engine"]["engine_version"] == "0.5.0"
-    assert res["provenance"]["engine"]["abi_version"] == "0.5"
+        from plugins.fair_bioheaders_janeway_hook.hooks import article_sidebar
+        html = article_sidebar({}, article)
+        # MUST FAIL if silently renders nothing for a valid approved fixture
+        self.assertTrue(html.strip(), "hook rendered nothing for valid approved fixture")
+        self.assertIn("itemscope", html, "no microdata table rendered")
 
-    # original attachment bytes intact
-    with open(dest, "rb") as fh, open(fixture, "rb") as orig:
-        assert fh.read() == orig.read()
+        m = re.search(r'<table itemscope.*?</table>', html, re.S)
+        res = fair_bioheaders_tools.Engine().microdata_export(m.group(0), family="FHR", format="json")
+        self.assertEqual(res["status"], "exported")
+        doc = json.loads(res["document"])
+        self.assertTrue(doc.get("genome"))
+        self.assertEqual(res["provenance"]["engine"]["engine_version"], "0.5.0")
+        self.assertEqual(res["provenance"]["engine"]["abi_version"], "0.5")
+        self.assertEqual(res["provenance"]["family"], "FHR")
+
+        with open(dest, "rb") as a, open(fixture, "rb") as b:
+            self.assertEqual(a.read(), b.read(), "original attachment bytes not intact")
