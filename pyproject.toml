@@ -16,11 +16,13 @@ dependencies = [
   "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@598d3a90e993ba9253ac7744524a04b970110f55",
   # Table-derived YAML/JSON export requires the shared Rust `microdata_export`
   # binding (Tools #276); no silent fallback to the legacy Python parser.
-  # NOTE: no published `fair-bioheaders-tools` release contains `microdata_export`
-  # yet (PyPI 0.4.0 predates Tools #276); until a release is published, install
-  # a source-built wheel from a Tools checkout containing Tools #276. This
-  # package does not grant release/publication authority.
-  "fair-bioheaders-tools",
+  # Pinned to the published engine wheel `fair-bioheaders-tools` 0.5.0
+  # (`core-v0.5.0`, PyPI; ABI 0.5; sha256 of the cp39-abi3 wheel recorded in
+  # docs/CANDIDATE-PIN.md and verified against the release `SHA256SUMS` in CI).
+  # Compatible toolkit revision `fair-bioheaders` @ Tools-Python 598d3a9
+  # (`_engine.REQUIRED_ABI="0.5"`); published `fair-bioheaders` 0.14.0 lacks
+  # `_engine`. This pin does not grant release/publication authority.
+  "fair-bioheaders-tools==0.5.0",
 ]
 
 [project.optional-dependencies]
