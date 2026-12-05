@@ -16,26 +16,12 @@ django = pytest.importorskip("django")
 
 # Requires real Janeway host + PostgreSQL + my plugin registered + FHJ_ATTACHMENT_ROOT + engine.
 
-def _setup_django():
-    import django
-    from django.conf import settings
-    if settings.configured:
-        try:
-            django.setup(); return
-        except Exception:
-            return
-    import os
-    os.environ.setdefault("JANEWAY_SETTINGS_MODULE", "janeway_victoria_settings")
-    from utils import load_janeway_settings
-    load_janeway_settings()
-
 # Requires real Janeway host + PostgreSQL + my plugin registered + FHJ_ATTACHMENT_ROOT + engine.
 pytestmark = pytest.mark.skipif(
     not os.environ.get("JANEWAY_HOST_TEST"), reason="set JANEWAY_HOST_TEST=1 + real sandbox"
 )
 
 def test_hook_renders_not_nothing_and_roundtrip(tmp_path):
-    _setup_django()
     from submission.models import Article, STAGE_PUBLISHED
     import core.plugin_loader as pl
     try:
