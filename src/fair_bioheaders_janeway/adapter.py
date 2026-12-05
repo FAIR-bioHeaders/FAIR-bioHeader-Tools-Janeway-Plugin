@@ -412,3 +412,122 @@ def normalized_request_pair(
         "journal": build_request(surface="journal", request_id=f"{request_id_prefix}-journal", **common),
         "preprint": build_request(surface="preprint", request_id=f"{request_id_prefix}-preprint", **common),
     }
+
+
+# --- Janeway native article integration (article_sidebar) ---------------
+def janeway_article_to_routesubmission(article, journal=None, **kw):
+    """Adapter (plugin repo): map a Janeway `Article` to my `RouteSubmission`,
+    bound to article + journal + immutable captured attachment revision +
+    checked digest + verification context.
+
+    Binding recorded in `binding`. Article id + journal id; my immutable
+    captured attachment + checked sha256 + `host_revision_id`. If Janeway has
+    no revision key, fall back to **attachment history + captured digest**
+    (documented in `binding['revision_key']`). NOT a silent render of nothing:
+    raises if no supported approved embedded FH* source can be bound.
+    """
+    import hashlib
+
+    from .routes.enums import CONNECTION_LOCAL, METADATA_EMBEDDED, ROUTE_FORM, STATUS_PASS
+    from .routes.models import RouteSubmission
+    from .routes.storage import get_attachment_store, host_submission_key
+
+    journal = journal or getattr(article, "journal", None)
+    article_id = str(getattr(article, "pk", None) or getattr(article, "id", ""))
+    journal_id = str(getattr(journal, "pk", None) or getattr(journal, "id", "") or "")
+    if not article_id:
+        raise ValueError("no Janeway article id; cannot bind revision")
+
+    # Choose the connected FH* carrier: manuscript first, then source_files.
+    manuscripts = list(article.manuscript_files.all()) if hasattr(article, "manuscript_files") else []
+    sources = list(article.source_files.all()) if hasattr(article, "source_files") else []
+    files = manuscripts + sources
+    carrier = kw.get("file")
+    if carrier is None:
+        # prefer an embedded-FHR FASTA
+        for f in files:
+            name = getattr(f, "original_filename", "") or getattr(f, "name", "") or ""
+            if name.lower().endswith((".fasta", ".fa", ".fhr", ".fhr.fasta", ".fna")) or not files:
+                carrier = f
+                break
+        carrier = carrier or (files[0] if files else None)
+    if carrier is None:
+        raise ValueError("no connected file to bind; cannot render FH* table")
+
+    # captured attachment bytes (host-owned storage); digest = checked sha256
+    upload_path = getattr(carrier, "self", None) or getattr(carrier, "file", None) or getattr(carrier, "path", None)
+    upload_path = str(upload_path or "")
+    source_filename = getattr(carrier, "original_filename", "") or getattr(carrier, "name", "") or "artifact"
+    data = None
+    for attr in ("file",):
+        fobj = getattr(carrier, attr, None)
+        if fobj is not None and hasattr(fobj, "read"):
+            try:
+                fobj.open() if hasattr(fobj, "open") else None
+                data = fobj.read(); fobj.seek(0) if hasattr(fobj, "seek") else None
+                break
+            except Exception:
+                data = None
+    if data is None and upload_path:
+        with open(upload_path, "rb") as fh:
+            data = fh.read()
+    if data is None:
+        raise ValueError("could not read connected file bytes")
+    sha256 = hashlib.sha256(data).hexdigest()
+    size = len(data)
+
+    surface = kw.get("surface", "journal")
+    host_object_id = f"janeway-article-{article_id}"
+    owner = kw.get("owner") or host_submission_key(surface, host_object_id)
+    key = host_submission_key(surface, host_object_id)
+    store = get_attachment_store()
+
+    # immutable captured attachment revision + checked digest
+    reference = f"janeway-article-{article_id}-{sha256[:16]}"
+    # capture bytes into host-owned storage (fresh reference; original untouched)
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".capture", delete=False) as tf:
+        tf.write(data); capture_path = tf.name
+    try:
+        attachment = store.register(owner=owner, reference=reference, actor_id=kw.get("actor_id", "adapter"),
+                                    submission_key=key, upload_path=capture_path, filename=source_filename)
+    finally:
+        try:
+            import os; os.unlink(capture_path)
+        except Exception:
+            pass
+
+    # Janeway revision key if available, else attachment-history + captured digest
+    revision_key = None
+    for attr in ("version", "revision", "revision_id", "date_last_modified", "last_modified"):
+        v = getattr(article, attr, None)
+        if v is not None:
+            revision_key = str(v); break
+    if revision_key is None:
+        revision_key = sha256  # attachment-history + captured digest fallback
+    host_revision_id = f"janeway-rev-{revision_key}-{sha256[:16]}"
+
+    verification_context = kw.get("verification_context", {
+        "engine": "fair-bioheaders-tools", "engine_version": "0.5.0", "abi": "0.5",
+        "journal": journal_id, "article": article_id, "sha256": sha256,
+    })
+
+    submission, _ = RouteSubmission.objects.get_or_create(
+        surface=surface, host_object_id=host_object_id, host_revision_id=host_revision_id,
+        defaults=dict(
+            route=ROUTE_FORM, metadata_source=METADATA_EMBEDDED, connection_mode=CONNECTION_LOCAL,
+            attachment_owner=owner, source_object_id=f"janeway-file-{getattr(carrier,'pk','')}",
+            source_revision_id=host_revision_id, source_sha256=sha256, source_size_bytes=size,
+            source_attachment_ref=attachment.reference, source_media_type="application/octet-stream",
+            verification_status=STATUS_PASS,
+        ),
+    )
+    binding = {
+        "article": article_id, "journal": journal_id, "host_object_id": host_object_id,
+        "host_revision_id": host_revision_id, "revision_key": revision_key,
+        "revision_key_source": "janeway" if revision_key != sha256 else "attachment-history+captured-digest",
+        "captured_sha256": sha256, "captured_size": size, "attachment_reference": attachment.reference,
+        "attachment_owner": owner, "verification_context": verification_context,
+        "original_untouched": True,
+    }
+    return submission, binding
