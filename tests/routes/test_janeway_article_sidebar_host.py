@@ -2,16 +2,19 @@
 
 FAILS if the native `article_sidebar` hook silently renders nothing for a valid
 approved fixture. Requires a running Janeway sandbox + installed plugin + engine
-(see docs/JANEWAY-HOST-TEST.md). Run under Janeway's `manage test` (its runner
-applies load_janeway_settings + BASE_DIR + DYLD); set JANEWAY_HOST_TEST=1 +
-FHR_FIXTURE + JOURNAL. No source-tree import of `fair_bioheaders_tools`.
+(see docs/JANEWAY-HOST-TEST.md). Run as a standalone module against a REAL seeded Janeway
+DB with proper Janeway settings (load_janeway_settings + BASE_DIR + DYLD); NOT
+under `manage test` (which uses a fresh test DB). NOT skipped. Set
+JANEWAY_HOST_TEST=1 + FHR_FIXTURE + JOURNAL. No source-tree import of
+`fair_bioheaders_tools`. If it cannot bind a real article / render, it FAILS
+(never silently passes / nothing-rendered).
 """
 import json
 import os
 import re
 import shutil
 
-from django.test import TransactionTestCase
+
 
 RUN = os.environ.get("JANEWAY_HOST_TEST") == "1"
 
@@ -27,11 +30,10 @@ def _journal():
     j.save()
     return j
 
-class JanewayArticleSidebarHostTests(TransactionTestCase):
-    databases = '__all__'
-    def test_hook_renders_not_nothing_and_roundtrip(self):
-        if not RUN:
-            self.skipTest("set JANEWAY_HOST_TEST=1 + real sandbox")
+import pytest
+
+@pytest.mark.django_db(transaction=True, databases="__all__", reset_sequences=True)
+def test_hook_renders_not_nothing_and_roundtrip():
         import django  # noqa
         from submission.models import Article, STAGE_PUBLISHED
         from django.utils import timezone
@@ -54,17 +56,17 @@ class JanewayArticleSidebarHostTests(TransactionTestCase):
                 "function": "article_sidebar",
                 "name": "FAIR bioHeaders article sidebar",
             })
-        self.assertTrue(settings.PLUGIN_HOOKS.get("article_sidebar"), "article_sidebar not registered")
+        assert settings.PLUGIN_HOOKS.get("article_sidebar"), "article_sidebar not registered"
 
         import fair_bioheaders_tools  # installed Rust binding; no silent fallback
         fixture = os.environ["FHR_FIXTURE"]
-        self.assertTrue(os.path.isfile(fixture))
+        assert os.path.isfile(fixture)
 
         U = get_user_model()
         article = Article.objects.filter(journal__code=os.environ.get("JOURNAL", "fh-test")).order_by("pk").first()
         if article is None:
             # seeded article not in test DB -> require real seeded host (not skipped, not faked)
-            self.fail("no article available; requires real seeded Janeway DB (not test DB)")
+            assert False, "no article available; requires real seeded Janeway DB (not test DB)"
         # set stage on the in-memory object; do not re-save (modeltranslation on
         # a fresh test DB can miss translation columns). Rendering reads memory.
         if article is not None:
@@ -74,7 +76,7 @@ class JanewayArticleSidebarHostTests(TransactionTestCase):
         # modeltranslation shortcut). A valid approved fixture that can't be
         # bound FAILS rather than rendering nothing.
         if article is None:
-            self.fail("no article available; requires real seeded Janeway DB (not test DB)")
+            assert False, "no article available"
         dest = os.path.join(settings.MEDIA_ROOT, "host-test-%s.fa" % article.pk)
         shutil.copy(fixture, dest)
         f = core_models.File.objects.create(article_id=article.pk, mime_type="text/x-fasta",
@@ -84,17 +86,17 @@ class JanewayArticleSidebarHostTests(TransactionTestCase):
         from plugins.fair_bioheaders_janeway_hook.hooks import article_sidebar
         html = article_sidebar({}, article)
         # MUST FAIL if silently renders nothing for a valid approved fixture
-        self.assertTrue(html.strip(), "hook rendered nothing for valid approved fixture")
-        self.assertIn("itemscope", html, "no microdata table rendered")
+        assert html.strip(), "hook rendered nothing for valid approved fixture (FAILS-IF-NOTHING-RENDERED)"
+        assert "itemscope" in html, "no microdata table rendered"
 
         m = re.search(r'<table itemscope.*?</table>', html, re.S)
         res = fair_bioheaders_tools.Engine().microdata_export(m.group(0), family="FHR", format="json")
-        self.assertEqual(res["status"], "exported")
+        assert res["status"] == "exported"
         doc = json.loads(res["document"])
-        self.assertTrue(doc.get("genome"))
-        self.assertEqual(res["provenance"]["engine"]["engine_version"], "0.5.0")
-        self.assertEqual(res["provenance"]["engine"]["abi_version"], "0.5")
-        self.assertEqual(res["provenance"]["family"], "FHR")
+        assert doc.get("genome")
+        assert res["provenance"]["engine"]["engine_version"] == "0.5.0"
+        assert res["provenance"]["engine"]["abi_version"] == "0.5"
+        assert res["provenance"]["family"] == "FHR"
 
         with open(dest, "rb") as a, open(fixture, "rb") as b:
-            self.assertEqual(a.read(), b.read(), "original attachment bytes not intact")
+            assert a.read() == b.read(), "original attachment bytes not intact"
