@@ -160,6 +160,13 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/verify_engine_wheel.sh" 0.5.0 /tmp/eng /tmp/fbh-candidate/bin/python
           # plugin as a WHEEL; no source-tree imports
           /tmp/fbh-candidate/bin/python -m pip install dist/fair_bioheaders_janeway-*.whl --no-deps
+          # Exercise artifact controls outside the checkout with their helper scripts.
+          TESTDIR=$(mktemp -d /tmp/fbh-artifact-tests.XXXXXX)
+          cp -R "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/scripts" "$TESTDIR/"
+          (
+            cd "$TESTDIR"
+            /tmp/fbh-candidate/bin/python -m pytest tests/test_artifact_verification.py -q -ra
+          )
 
       - name: Record exact artifact identities + no source-tree imports
         run: |
