@@ -4,8 +4,8 @@
 This module renders a reviewable article workflow surface for a RouteSubmission:
 - always-present metadata table (HTML microdata generated via Tools-Python)
 - downloadable metadata export generated from the rendered table's
-  machine-readable microdata (microdata -> Tools-Python parse -> YAML/JSON),
-  not from scraped visible text
+  machine-readable microdata (microdata -> shared Rust ``microdata_export``
+  -> YAML/JSON), not from scraped visible text
 - downloadable file-bound FH* header when a file is connected
 - supplementary file links when data are connected
 - muted "(verified)" indicator only after byte-level verification PASS
@@ -14,7 +14,9 @@ Boundaries:
 - No #16 external byte verification implementation.
 - No #17-complete Janeway production integration/JATS-to-HTML claim.
 - No plugin-local FH semantic parser/checksum/schema/export implementation;
-  Tools-Python is used for every FH* operation.
+  table-derived YAML/JSON export uses the shared Rust ``microdata_export``
+  binding (`fair_bioheaders_tools`); no silent fall back to the Python
+  parser. Table rendering and file-bound header handling use Tools-Python.
 - Metadata-only downloads are metadata exports, not file-bound FH* headers.
 - Local filesystem paths are never rendered; connected files are served
   through the permission-checked HTTP endpoints of views.py.
@@ -61,6 +63,11 @@ class DownloadArtifact:
     media_type: str
     content: bytes
     label: str
+    # Shared Rust provenance/loss/refusal reporting (metadata exports only;
+    # None/empty for carrier header bytes). Served download bytes are unaffected.
+    provenance: dict[str, Any] | None = None
+    losses: tuple = ()
+    warnings: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -242,42 +249,85 @@ def render_metadata_microdata_table(submission: RouteSubmission) -> str:
     )
 
 
-def _parsed_table_values(submission: RouteSubmission) -> fhr_class:
-    """Parse the rendered table's microdata with the shared parser.
+# Table-derived export target families supported by the shared Rust API.
+SUPPORTED_EXPORT_FAMILY = "FHR"
 
-    The downloadable documents are generated from the table the reader sees,
-    so the visible table and the download cannot drift apart.
+
+def _rust_microdata_export(table: str, fmt: str) -> dict[str, Any]:
+    """Export the rendered table through the shared Rust ``microdata_export``.
+
+    Requires the installed Rust binding (`fair_bioheaders_tools`); there is no
+    silent fall back to the legacy Tools-Python `input_microdata` + `output_*`
+    route. Refusals (malformed table, unsupported family/container, contradictory
+    approved values, limits) propagate. Returns the full Rust result including
+    document bytes, warnings, losses and provenance.
     """
-    table = render_metadata_microdata_table(submission)
-    parsed = fhr_class()
     try:
-        parsed.input_microdata(table)
+        import fair_bioheaders_tools  # noqa: F401
+    except Exception as exc:  # pragma: no cover - exercised by missing-runtime tests
+        raise ArticleRenderError(
+            "table-derived export requires the installed Rust binding "
+            f"`fair_bioheaders_tools` (microdata_export); no Python fallback: {exc}"
+        ) from exc
+    if not hasattr(fair_bioheaders_tools, "Engine"):
+        raise ArticleRenderError(  # pragma: no cover - defensive
+            "installed fair_bioheaders_tools has no Engine; microdata_export unavailable"
+        )
+    try:
+        engine = fair_bioheaders_tools.Engine()
     except Exception as exc:
         raise ArticleRenderError(
-            "The rendered table could not be parsed by Tools-Python"
+            f"could not construct the Rust microdata engine: {exc}"
         ) from exc
-    return parsed
+    microdata_export = getattr(engine, "microdata_export", None)
+    if not callable(microdata_export):
+        raise ArticleRenderError(
+            "installed fair_bioheaders_tools Engine has no microdata_export; "
+            "requires a Tools engine containing Tools #276; no Python fallback"
+        )
+    try:
+        result = engine.microdata_export(
+            table, family=SUPPORTED_EXPORT_FAMILY, format=fmt
+        )
+    except Exception as exc:
+        raise ArticleRenderError(
+            f"shared Rust microdata_export refused the rendered table: {exc}"
+        ) from exc
+    document = result.get("document") if isinstance(result, dict) else None
+    if not isinstance(document, (bytes, bytearray)):
+        raise ArticleRenderError(
+            "shared Rust microdata_export returned no document bytes"
+        )
+    return result
+
+
+def _rust_table_export(submission: RouteSubmission, fmt: str) -> dict[str, Any]:
+    """Render the article table, then export it through shared Rust."""
+    table = render_metadata_microdata_table(submission)
+    return _rust_microdata_export(table, fmt)
 
 
 def build_download_artifact(submission: RouteSubmission, fmt: str) -> DownloadArtifact:
     """Build a download from the rendered table (or the connected carrier).
 
     The metadata exports are generated from the machine-readable microdata of
-    the table the reader sees (a Tools-Python round trip), not by scraping
-    visible cell text. The header download is the connected carrier's own FH*
-    header bytes, unmodified.
+    the table the reader sees via the shared Rust ``microdata_export`` binding
+    (not by scraping visible cell text, not via the legacy Python serializer).
+    The FH checksum in a file-bound header follows combine semantics; the
+    metadata-only export invents no checksum. The header download is the
+    connected carrier's own FH* header bytes, unmodified.
     """
     if fmt in {"yaml", "json"}:
-        parsed = _parsed_table_values(submission)
-        try:
-            content = getattr(parsed, f"output_{fmt}")().encode("utf-8")
-        except Exception as exc:
-            raise ArticleRenderError("Shared metadata serialization failed") from exc
+        result = _rust_table_export(submission, fmt)
+        content = bytes(result["document"])
         return DownloadArtifact(
             filename=f"fh-metadata-submission-{submission.pk}.{fmt}",
             media_type=f"application/{fmt}",
             content=content,
             label=f"Download metadata ({fmt.upper()})",
+            provenance=result.get("provenance") if isinstance(result, dict) else None,
+            losses=tuple(result.get("losses") or ()) if isinstance(result, dict) else (),
+            warnings=tuple(result.get("warnings") or ()) if isinstance(result, dict) else (),
         )
 
     if fmt == "header":

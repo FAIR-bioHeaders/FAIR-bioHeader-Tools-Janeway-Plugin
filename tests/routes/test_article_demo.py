@@ -70,6 +70,11 @@ META = {
     },
     "version": "1.0.0",
     "metadataAuthor": [{"name": "Demo Author"}],
+    # FHR schema requires these; the shared Rust microdata_export validates
+    # metadata completeness (no checksum is invented for metadata-only export).
+    "assemblyAuthor": [{"name": "Demo Assembler"}],
+    "dateCreated": "2024-01-01",
+    "masking": "not-masked",
 }
 
 

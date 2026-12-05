@@ -165,6 +165,11 @@ def main(out_dir: str):
         },
         "version": "1.0.0",
         "metadataAuthor": [{"name": "Demo Author"}],
+        # FHR schema completeness required by shared Rust microdata_export
+        # (no checksum invented for metadata-only export).
+        "assemblyAuthor": [{"name": "Demo Assembler"}],
+        "dateCreated": "2024-01-01",
+        "masking": "not-masked",
     }
 
     manifest: dict = {
