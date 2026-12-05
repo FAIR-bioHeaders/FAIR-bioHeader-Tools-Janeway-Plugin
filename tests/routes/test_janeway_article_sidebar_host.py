@@ -77,10 +77,11 @@ class JanewayArticleSidebarHostTests(TransactionTestCase):
         if article is not None:
             article.stage = STAGE_PUBLISHED
             article.date_published = timezone.now() - timezone.timedelta(minutes=5)
-        # modeltranslation on a fresh test DB can't create a minimal article;
-        # then nothing to render. On a real seeded host this branch isn't hit.
+        # NOT skipped, NOT faked: must have a real seeded article (no test-DB
+        # modeltranslation shortcut). A valid approved fixture that can't be
+        # bound FAILS rather than rendering nothing.
         if article is None:
-            self.skipTest("no article available in (test) DB; use seeded real DB")
+            self.fail("no article available; requires real seeded Janeway DB (not test DB)")
         dest = os.path.join(settings.MEDIA_ROOT, "host-test-%s.fa" % article.pk)
         shutil.copy(fixture, dest)
         f = core_models.File.objects.create(article_id=article.pk, mime_type="text/x-fasta",
