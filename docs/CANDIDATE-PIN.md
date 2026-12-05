@@ -41,10 +41,12 @@ published compatible pair; no release/deployment.
 
 Engine wheels published: `cp39-abi3` macOS (`macosx_10_12_x86_64`,
 `macosx_11_0_arm64`), `manylinux_2_28_{x86_64,aarch64}`, `musllinux_1_2_*`,
-`win_amd64`, `.tar.gz`. **Not** evidence for any untested platform; only
-macOS-arm64 was executed here. CI runs the Linux `manylinux`/`musllinux`
-wheels in CI where invoked; do not substitute source-built engine while
-claiming published-wheel validation.
+`win_amd64`, `.tar.gz`. Binary-only install uses `--only-binary :all:`. **Not**
+evidence for any untested platform; only macOS-arm64 was executed locally; CI
+runs the Linux `manylinux` engine here, **musl is a published wheel but not a
+lane exercised by Ubuntu CI**; do not substitute source-built engine while
+claiming published-wheel validation. `.tar.gz` (sdist) is published but NOT
+used (binary-only).
 
 ## Clean fresh-environment invocation (candidate mode B)
 
@@ -54,23 +56,27 @@ python3 -m venv .venv
 python -m pip install --upgrade pip
 # exact compatible ABI 0.5 toolkit revision (source candidate, NOT published toolkit)
 python -m pip install "fair-bioheaders @ git+https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools-Python.git@598d3a90e993ba9253ac7744524a04b970110f55"
-# PUBLISHED engine wheel; DOWNLOAD FIRST, then verify sha256 vs release SHA256SUMS
-# BEFORE install (fails the invocation on mismatch; not comments):
-python -m pip download "fair-bioheaders-tools==0.5.0" --no-deps -d /tmp/eng
-ENGWHL=$(ls /tmp/eng/fair_bioheaders_tools-0.5.0-*.whl)
-curl -sL https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools/releases/download/core-v0.5.0/SHA256SUMS -o /tmp/eng/SHA256SUMS
-NAME=$(basename "$ENGWHL")
-EXPECT=$(grep -F "$NAME" /tmp/eng/SHA256SUMS | awk '{print $1}')
-OBSERVED=$(sha256sum "$ENGWHL" | awk '{print $1}')
-test -n "$EXPECT" && test "$EXPECT" = "$OBSERVED" || { echo "engine sha256 mismatch" >&2; exit 1; }
-python -m pip install "$ENGWHL"   # or pip install "fair-bioheaders-tools==0.5.0" (still verify per above)
+# PUBLISHED engine wheel; BINARY-ONLY; DOWNLOAD FIRST, verify sha256 vs release
+# SHA256SUMS BEFORE install; propagate manifest/download failures; require
+# exactly one wheel-basename entry + valid sha256; reject missing/mismatched.
+# Runnable OUTSIDE any checkout. Uses the shipped, reproducible script:
+scripts/verify_engine_wheel.sh 0.5.0 /tmp/eng python
+# (3rd arg = python interpreter; uses `python -m pip`; or run `python -m pip install ...` per CI)
+# which executes check_wheel_sha256.sh. No sdist, no source engine, no fallback.
 # plugin as a WHEEL (not source tree), then tests:
 python -m pip install --upgrade pip build
-python -m build --wheel --outdir dist <plugin-checkout>@<commit>
+# Build from a REAL checkout at the selected commit (not a literal placeholder).
+# Substitute the actual path + commit of your checkout:
+PLUGIN_CHECKOUT=/path/to/plugin-checkout   # a real git checkout
+PLUGIN_COMMIT=<commit>                      # e.g. the pinned revision
+git -C "$PLUGIN_CHECKOUT" checkout "$PLUGIN_COMMIT"
+python -m build --wheel --outdir dist "$PLUGIN_CHECKOUT"
 python -m pip install dist/fair_bioheaders_janeway-*.whl --no-deps
 python -m pip install "Django>=4.2,<6.0" "pytest>=7,<10" "pytest-django>=4.8,<5"
-# nothing on PYTHONPATH from a source checkout; installed site-packages only:
-python -m pytest <tests>
+# Run tests OUTSIDE that checkout; nothing on PYTHONPATH from a source checkout;
+# copy tests to a temp dir and run against installed site-packages:
+TESTDIR=$(mktemp -d); cp -R "$PLUGIN_CHECKOUT/tests" "$TESTDIR/tests"; cd "$TESTDIR"
+python -m pytest tests
 ```
 
 **No silent fallback:** if `fair_bioheaders_tools`/`microdata_export` is absent,
