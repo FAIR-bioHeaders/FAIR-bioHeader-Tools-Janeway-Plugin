@@ -63,15 +63,8 @@ class JanewayArticleSidebarHostTests(TransactionTestCase):
         U = get_user_model()
         article = Article.objects.filter(journal__code=os.environ.get("JOURNAL", "fh-test")).order_by("pk").first()
         if article is None:
-            # no article in (test) DB; create + re-read, then render. modeltranslation
-            # save on a fresh DB is tolerated.
-            owner = U.objects.first() or U.objects.create_user(username="hosttest", email="hosttest@example.test")
-            try:
-                article = Article(journal=_journal(), title="host test", owner=owner)
-                article.save()
-                article.refresh_from_db()
-            except Exception:
-                article = None
+            # seeded article not in test DB -> require real seeded host (not skipped, not faked)
+            self.fail("no article available; requires real seeded Janeway DB (not test DB)")
         # set stage on the in-memory object; do not re-save (modeltranslation on
         # a fresh test DB can miss translation columns). Rendering reads memory.
         if article is not None:
