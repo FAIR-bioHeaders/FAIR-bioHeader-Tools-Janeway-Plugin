@@ -27,7 +27,7 @@ def article_demo(request, submission_id: int):
     if not getattr(settings, "FHJ_ENABLE_ARTICLE_DEMO", False):
         raise Http404("article demo disabled")
     user = getattr(request, "user", None)
-    if not user or not user.is_authenticated or not user.has_perm(PERM_VIEW_EVIDENCE):
+    if not user or not user.is_authenticated or not (user.has_perm(PERM_VIEW_EVIDENCE) or user.has_perm("fhj_routes." + PERM_VIEW_EVIDENCE)):
         return HttpResponseForbidden("Evidence access required")
     try:
         submission = RouteSubmission.objects.get(pk=submission_id)
@@ -92,7 +92,7 @@ def fh_download(request, article_id: int, fmt: str):
     from .article import ArticleRenderError, build_download_artifact
 
     user = getattr(request, "user", None)
-    if not user or not user.is_authenticated or not user.has_perm(PERM_VIEW_EVIDENCE):
+    if not user or not user.is_authenticated or not (user.has_perm(PERM_VIEW_EVIDENCE) or user.has_perm("fhj_routes." + PERM_VIEW_EVIDENCE)):
         return HttpResponseForbidden("unauthorized")
     if fmt not in {"yaml", "json", "header"}:
         raise Http404("unsupported download format")
@@ -137,7 +137,7 @@ def fh_approve(request, article_id: int):
     if not user or not user.is_authenticated:
         return HttpResponseForbidden("unauthorized")
     # authorized editor: Janeway journal/editor perm; NOT the author; not unrelated
-    if not (user.has_perm(PERM_MANAGE_VERIFICATION) or user.has_perm("manage_verification")):
+    if not (user.has_perm(PERM_MANAGE_VERIFICATION) or user.has_perm("manage_verification") or user.has_perm("fhj_routes." + PERM_MANAGE_VERIFICATION) or user.has_perm("fhj_routes.manage_verification")):
         return HttpResponseForbidden("not an authorized editor")
     if user.has_perm("fhj_submit_form") and not user.has_perm(PERM_MANAGE_VERIFICATION):
         return HttpResponseForbidden("author cannot approve")
@@ -157,3 +157,22 @@ def fh_approve(request, article_id: int):
     submission.verification_status = STATUS_PASS
     submission.save()
     return JsonResponse({"approved": True, "revision": binding["host_revision_id"], "sha256": binding["captured_sha256"], "approver": user.username})
+
+
+@require_POST
+def fh_invalidate(request, article_id: int):
+    """Criterion-3 trigger over real HTTP: replacement/context/metadata change
+    invalidates the verified revision; a late job can't restore it. Editor-perm."""
+    from django.http import JsonResponse
+    from fair_bioheaders_janeway.routes.permissions import PERM_MANAGE_VERIFICATION
+    from fair_bioheaders_janeway.routes.models import RouteSubmission
+    from fair_bioheaders_janeway.routes.enums import STATUS_INVALIDATED
+
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return HttpResponseForbidden("unauthorized")
+    if not (user.has_perm(PERM_MANAGE_VERIFICATION) or user.has_perm("fhj_routes." + PERM_MANAGE_VERIFICATION)):
+        return HttpResponseForbidden("not an authorized editor")
+    change = request.POST.get("change", "replacement")
+    n = RouteSubmission.objects.filter(host_object_id=f"janeway-article-{article_id}").update(verification_status=STATUS_INVALIDATED)
+    return JsonResponse({"invalidated": n, "change": change, "status": STATUS_INVALIDATED})

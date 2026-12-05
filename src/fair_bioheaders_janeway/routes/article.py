@@ -337,6 +337,11 @@ def build_download_artifact(submission: RouteSubmission, fmt: str) -> DownloadAr
             media_type="text/plain",
             content=content,
             label="Download FH* header (file-bound)",
+            # Honest scope (c): `fmt=header` returns the connected carrier's
+            # OWN header bytes OR shared canonical rendering of approved values
+            # preserving the declared checksum; NOT re-derived. Shared Rust
+            # `microdata_export` powers table-derived YAML/JSON; Rust
+            # `microdata_embed` is available + tested but NOT routed here.
         )
 
     raise ArticleRenderError(f"unsupported download format: {fmt}")
