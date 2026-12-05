@@ -12,7 +12,15 @@ def article_sidebar(context, article):
     from fair_bioheaders_janeway.routes.article import render_article_html
 
     submission, _binding = janeway_article_to_routesubmission(article)
-    html = render_article_html(submission)
+    # Link downloads to my registered `fh_download` route bound to this article's revision
+    article_id = getattr(article, "pk", None) or getattr(article, "id", "")
+    try:
+        from django.urls import reverse
+        base = reverse("fhj_routes:fh_download", args=[article_id, "yaml"]).replace("yaml", "{fmt}")
+        yaml_url = base.replace("{fmt}", "yaml"); json_url = base.replace("{fmt}", "json"); header_url = base.replace("{fmt}", "header")
+    except Exception:
+        yaml_url = json_url = header_url = "?download=yaml"
+    html = render_article_html(submission, yaml_url=yaml_url, json_url=json_url, header_url=header_url)
     if not html.strip():
         raise RuntimeError(
             "fair_bioheaders article_sidebar rendered nothing for a valid "
