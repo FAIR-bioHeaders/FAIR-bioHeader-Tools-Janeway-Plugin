@@ -81,7 +81,9 @@ def test_hook_renders_not_nothing_and_roundtrip():
         # bound FAILS rather than rendering nothing.
         if article is None:
             assert False, "no article available"
-        dest = os.path.join(settings.MEDIA_ROOT, "host-test-%s.fa" % article.pk)
+        dest_dir = os.path.join(settings.MEDIA_ROOT, "files", "articles", str(article.pk))
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, "host-test-%s.fa" % article.pk)
         shutil.copy(fixture, dest)
         f = core_models.File.objects.create(article_id=article.pk, mime_type="text/x-fasta",
                                             original_filename="x.fa", uuid_filename=os.path.basename(dest))
