@@ -41,6 +41,10 @@ def test_hook_renders_not_nothing_and_roundtrip():
         from django.contrib.auth import get_user_model
         from django.conf import settings
         from journal.models import Journal
+        from fair_bioheaders_janeway.adapter import build_request, verify_request
+        from fair_bioheaders_janeway.contract import CONTRACT_VERSION
+        from fair_bioheaders_janeway.routes.enums import STATUS_PASS
+        from fair_bioheaders_janeway.routes.models import FHVerificationRecord
 
         # register the native article_sidebar hook through Janeway's plugin loader
         if not settings.PLUGIN_HOOKS.get("article_sidebar"):
@@ -83,11 +87,42 @@ def test_hook_renders_not_nothing_and_roundtrip():
                                             original_filename="x.fa", uuid_filename=os.path.basename(dest))
         article.manuscript_files.add(f)
 
+        from fair_bioheaders_janeway.adapter import janeway_article_to_routesubmission
+        submission, _binding = janeway_article_to_routesubmission(article)
+        request = build_request(
+            surface="journal",
+            request_id=f"host-test-{article.pk}",
+            source_path=dest,
+            source_object_id=submission.source_object_id,
+            source_revision_id=submission.source_revision_id,
+            require_rust_engine=True,
+        )
+        result = verify_request(request)
+        assert result.overall == STATUS_PASS, "fixture did not pass the installed worker"
+        FHVerificationRecord.objects.create(
+            submission=submission,
+            contract_version=CONTRACT_VERSION,
+            request_id=result.request_id,
+            surface=result.surface,
+            source_sha256=submission.source_sha256,
+            source_size_bytes=submission.source_size_bytes,
+            overall=result.overall,
+            stale=result.stale,
+            result_json=result.to_dict(),
+            errors=result.errors,
+        )
+        submission.verification_status = STATUS_PASS
+        submission.approval_status = STATUS_PASS
+        submission.save(update_fields=["verification_status", "approval_status", "updated_at"])
+
         from plugins.fair_bioheaders_janeway_hook.hooks import article_sidebar
         html = article_sidebar({}, article)
-        # MUST FAIL if silently renders nothing for a valid approved fixture
+        assert "fh-sidebar-unavailable" not in html, "approved public fixture did not render"
         assert html.strip(), "hook rendered nothing for valid approved fixture (FAILS-IF-NOTHING-RENDERED)"
         assert "itemscope" in html, "no microdata table rendered"
+        assert "<html" not in html.lower() and "<body" not in html.lower()
+        assert "fh-report" not in html
+        assert "fh-download/yaml" in html and "fh-download/json" in html
 
         m = re.search(r'<table itemscope.*?</table>', html, re.S)
         res = fair_bioheaders_tools.Engine().microdata_export(m.group(0), family="FHR", format="json")

@@ -22,6 +22,71 @@ from .permissions import PERM_VIEW_EVIDENCE
 from .source import SourceUnavailable, metadata_snapshot, source_snapshot
 
 
+def _has_current_verification(submission: RouteSubmission) -> bool:
+    from ..contract import CONTRACT_VERSION
+    from .enums import STATUS_PASS
+
+    if submission.verification_status != STATUS_PASS:
+        return False
+    record = submission.verification_records.order_by("-created_at").first()
+    if (
+        record is None
+        or record.overall != STATUS_PASS
+        or record.stale
+        or record.contract_version != CONTRACT_VERSION
+        or record.surface != submission.surface
+        or record.source_sha256 != submission.source_sha256
+        or record.source_size_bytes != submission.source_size_bytes
+    ):
+        return False
+    result = record.result_json
+    if not isinstance(result, dict):
+        return False
+    source = result.get("source")
+    observed = result.get("source_observed")
+    layers = result.get("layers")
+    statuses = {
+        layer.get("name"): layer.get("status")
+        for layer in layers
+        if isinstance(layer, dict)
+    } if isinstance(layers, list) else {}
+    return bool(
+        result.get("overall") == STATUS_PASS
+        and not result.get("stale")
+        and not result.get("errors")
+        and isinstance(source, dict)
+        and source.get("sha256") == submission.source_sha256
+        and source.get("size_bytes") == submission.source_size_bytes
+        and source.get("object_id") == submission.source_object_id
+        and source.get("revision_id") == submission.source_revision_id
+        and isinstance(observed, dict)
+        and observed.get("sha256") == submission.source_sha256
+        and observed.get("size_bytes") == submission.source_size_bytes
+        and statuses.get("source_identity") == STATUS_PASS
+        and statuses.get("schema") == STATUS_PASS
+        and statuses.get("integrity") == STATUS_PASS
+        and not any(status in {"fail", "error"} for status in statuses.values())
+    )
+
+
+def _is_published(article) -> bool:
+    try:
+        from submission.models import STAGE_PUBLISHED
+    except ImportError:
+        return False
+    return getattr(article, "stage", None) == STAGE_PUBLISHED
+
+
+def _is_public_revision(article, submission: RouteSubmission) -> bool:
+    from .enums import STATUS_PASS
+
+    return (
+        _is_published(article)
+        and submission.approval_status == STATUS_PASS
+        and _has_current_verification(submission)
+    )
+
+
 @require_GET
 def article_demo(request, submission_id: int):
     if not getattr(settings, "FHJ_ENABLE_ARTICLE_DEMO", False):
@@ -82,18 +147,12 @@ def article_demo(request, submission_id: int):
 
 @require_GET
 def fh_download(request, article_id: int, fmt: str):
-    """Serve `build_download_artifact` bound to the Janeway article's exact
-    revision; accessible Content-Disposition + media-type. Authorized + not
-    stale: re-binds current captured digest + verification context."""
-    from django.conf import settings
+    """Serve an artifact only for a currently verified, approved public revision."""
     from submission.models import Article
 
     from fair_bioheaders_janeway.adapter import janeway_article_to_routesubmission
     from .article import ArticleRenderError, build_download_artifact
 
-    user = getattr(request, "user", None)
-    if not user or not user.is_authenticated or not (user.has_perm(PERM_VIEW_EVIDENCE) or user.has_perm("fhj_routes." + PERM_VIEW_EVIDENCE)):
-        return HttpResponseForbidden("unauthorized")
     if fmt not in {"yaml", "json", "header"}:
         raise Http404("unsupported download format")
     try:
@@ -102,16 +161,15 @@ def fh_download(request, article_id: int, fmt: str):
         raise Http404("article not found")
     try:
         submission, _binding = janeway_article_to_routesubmission(article, request.journal if hasattr(request, "journal") else None)
-        # Criterion 3: a stale/invalidated revision stops serving the export;
-        # a late job cannot restore it; must re-verify + approve a fresh revision.
-        from .enums import STATUS_STALE, STATUS_INVALIDATED
-        if submission.verification_status in {STATUS_STALE, STATUS_INVALIDATED}:
-            return HttpResponseForbidden("stale/invalidated revision; export not served until re-verified + approved")
+        if not _is_public_revision(article, submission):
+            raise Http404("approved public revision not found")
         artifact = build_download_artifact(submission, fmt)
+    except Http404:
+        raise
     except ArticleRenderError as exc:
-        return HttpResponseForbidden(f"download refused: {exc}")
+        raise Http404("download unavailable") from exc
     except Exception as exc:
-        raise Http404(f"download unavailable: {exc}")
+        raise Http404("download unavailable") from exc
     resp = HttpResponse(artifact.content, content_type=artifact.media_type)
     resp["Content-Disposition"] = f'attachment; filename="{artifact.filename}"'
     resp["Content-Length"] = str(len(artifact.content))
@@ -127,10 +185,7 @@ def fh_approve(request, article_id: int):
     from submission.models import Article
 
     from fair_bioheaders_janeway.routes.permissions import PERM_MANAGE_VERIFICATION
-    from fair_bioheaders_janeway.routes.services import RouteServiceError, require_perm
-
-    from fair_bioheaders_janeway.routes.models import RouteSubmission
-    from fair_bioheaders_janeway.routes.enums import STATUS_PASS, STATUS_STALE, STATUS_INVALIDATED
+    from fair_bioheaders_janeway.routes.enums import STATUS_PASS
     from fair_bioheaders_janeway.adapter import janeway_article_to_routesubmission
 
     user = getattr(request, "user", None)
@@ -151,11 +206,11 @@ def fh_approve(request, article_id: int):
         submission, binding = janeway_article_to_routesubmission(article, request.journal if hasattr(request, "journal") else None)
     except Exception as exc:
         raise Http404(f"cannot bind verified revision: {exc}")
-    # refuse stale/invalidated; only approve verified revision
-    if submission.verification_status in {STATUS_STALE, STATUS_INVALIDATED}:
-        return HttpResponseForbidden("cannot approve stale/invalidated revision")
-    submission.verification_status = STATUS_PASS
-    submission.save()
+    if not _has_current_verification(submission):
+        return HttpResponseForbidden("a current passing verification is required")
+    submission.approval_status = STATUS_PASS
+    submission.approval_detail = f"approved verified revision {binding['host_revision_id']}"
+    submission.save(update_fields=["approval_status", "approval_detail", "updated_at"])
     return JsonResponse({"approved": True, "revision": binding["host_revision_id"], "sha256": binding["captured_sha256"], "approver": user.username})
 
 

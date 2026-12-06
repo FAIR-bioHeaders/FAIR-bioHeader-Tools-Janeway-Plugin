@@ -428,9 +428,16 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
     """
     import hashlib
 
-    from .routes.enums import CONNECTION_LOCAL, METADATA_EMBEDDED, ROUTE_FORM, STATUS_PASS
+    from django.conf import settings
+
+    from .routes.enums import CONNECTION_LOCAL, METADATA_EMBEDDED, ROUTE_FORM
     from .routes.models import RouteSubmission
-    from .routes.storage import get_attachment_store, host_submission_key
+    from .routes.storage import (
+        DEFAULT_MAX_BYTES,
+        get_attachment_store,
+        host_submission_key,
+        safe_component,
+    )
 
     journal = journal or getattr(article, "journal", None)
     article_id = str(getattr(article, "pk", None) or getattr(article, "id", ""))
@@ -454,7 +461,8 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
     if carrier is None:
         raise ValueError("no connected file to bind; cannot render FH* table")
 
-    # captured attachment bytes (host-owned storage); digest = checked sha256
+    # Capture to a bounded temporary file while hashing; never materialize an
+    # upload in memory before the attachment store can enforce its limit.
     if callable(getattr(carrier, "get_file_path", None)):
         upload_path = carrier.get_file_path(article)
     else:
@@ -464,77 +472,144 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
         # Janeway core.File: resolve uuid_filename under MEDIA_ROOT
         uuid_name = getattr(carrier, "uuid_filename", "") or ""
         if uuid_name:
-            import os
-            from django.conf import settings
             candidate = os.path.join(getattr(settings, "MEDIA_ROOT", ""), uuid_name)
             if os.path.isfile(candidate):
                 upload_path = candidate
             elif os.path.isfile(uuid_name):
                 upload_path = uuid_name
     source_filename = getattr(carrier, "original_filename", "") or getattr(carrier, "name", "") or "artifact"
-    data = None
-    for attr in ("file",):
-        fobj = getattr(carrier, attr, None)
-        if fobj is not None and hasattr(fobj, "read"):
-            try:
-                fobj.open() if hasattr(fobj, "open") else None
-                data = fobj.read(); fobj.seek(0) if hasattr(fobj, "seek") else None
-                break
-            except Exception:
-                data = None
-    if data is None and upload_path:
-        with open(upload_path, "rb") as fh:
-            data = fh.read()
-    if data is None:
+    store = get_attachment_store()
+    max_bytes = int(
+        getattr(store, "max_bytes", getattr(settings, "FHJ_ATTACHMENT_MAX_BYTES", DEFAULT_MAX_BYTES))
+    )
+    if max_bytes <= 0:
+        raise ValueError("the connected file size limit must be positive")
+
+    stream = None
+    close_stream = False
+    if upload_path:
+        stream = open(upload_path, "rb")
+        close_stream = True
+    else:
+        file_object = getattr(carrier, "file", None)
+        if file_object is not None and hasattr(file_object, "read"):
+            if hasattr(file_object, "open"):
+                file_object.open()
+            stream = file_object
+    if stream is None:
         raise ValueError("could not read connected file bytes")
-    sha256 = hashlib.sha256(data).hexdigest()
-    size = len(data)
+
+    digest = hashlib.sha256()
+    size = 0
+    capture_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".capture", delete=False) as captured:
+            capture_path = captured.name
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > max_bytes:
+                    raise ValueError("the connected file exceeds the configured size limit")
+                digest.update(chunk)
+                captured.write(chunk)
+        sha256 = digest.hexdigest()
+    except Exception:
+        if capture_path:
+            try:
+                os.unlink(capture_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        if close_stream:
+            stream.close()
 
     surface = kw.get("surface", "journal")
     host_object_id = f"janeway-article-{article_id}"
     key = host_submission_key(surface, host_object_id)
-    store = get_attachment_store()
-    owner = kw.get("owner") or store.new_owner()  # server-generated namespace token
+    verification_context = None
+    worker_result = kw.get("verification_result")
+    if worker_result is not None:
+        if not isinstance(worker_result, VerificationResult):
+            os.unlink(capture_path)
+            raise ValueError("verification_result must be an evaluated worker result")
+        observed_source = worker_result.source_observed
+        if (
+            worker_result.source.get("sha256") != sha256
+            or worker_result.source.get("size_bytes") != size
+            or observed_source is None
+            or observed_source.sha256 != sha256
+            or observed_source.size_bytes != size
+        ):
+            os.unlink(capture_path)
+            raise ValueError("verification result does not match the captured article bytes")
+        verification_context = {
+            "contract_version": worker_result.contract_version,
+            "overall": worker_result.overall,
+            "provenance": worker_result.provenance,
+        }
+    revision_key = next(
+        (
+            str(getattr(article, attr))
+            for attr in ("version", "revision", "revision_id", "date_last_modified", "last_modified")
+            if getattr(article, attr, None) is not None
+        ),
+        sha256,
+    )
+    identity = json.dumps(
+        {
+            "article_revision": revision_key,
+            "journal_id": journal_id,
+            "sha256": sha256,
+            "verification_context": verification_context,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    host_revision_id = f"janeway-rev-{hashlib.sha256(identity.encode('utf-8')).hexdigest()}"
 
-    # immutable captured attachment revision + checked digest
     reference = f"janeway-article-{article_id}-{sha256[:16]}"
-    # capture bytes into host-owned storage (fresh reference; original untouched)
-    import tempfile
-    with tempfile.NamedTemporaryFile(suffix=".capture", delete=False) as tf:
-        tf.write(data); capture_path = tf.name
     try:
-        attachment = store.register(owner=owner, reference=reference, actor_id=kw.get("actor_id", "adapter"),
-                                    submission_key=key, upload_path=capture_path, filename=source_filename)
+        candidate_owner = safe_component(kw.get("owner") or store.new_owner(), "owner")
+        submission, _ = RouteSubmission.objects.get_or_create(
+            surface=surface,
+            host_object_id=host_object_id,
+            host_revision_id=host_revision_id,
+            defaults=dict(
+                route=ROUTE_FORM,
+                metadata_source=METADATA_EMBEDDED,
+                connection_mode=CONNECTION_LOCAL,
+                journal_id=journal_id,
+                verification_context=verification_context,
+                attachment_owner=candidate_owner,
+                source_object_id=f"janeway-file-{getattr(carrier, 'pk', '')}",
+                source_revision_id=host_revision_id,
+                source_sha256=sha256,
+                source_size_bytes=size,
+                source_attachment_ref=reference,
+                source_media_type="application/octet-stream",
+            ),
+        )
+        owner = safe_component(submission.attachment_owner or candidate_owner, "owner")
+        if not submission.attachment_owner:
+            submission.attachment_owner = owner
+            submission.save(update_fields=["attachment_owner", "updated_at"])
+        attachment = store.register(
+            owner=owner,
+            reference=reference,
+            actor_id=kw.get("actor_id", "adapter"),
+            submission_key=key,
+            upload_path=capture_path,
+            filename=source_filename,
+        )
     finally:
         try:
-            import os; os.unlink(capture_path)
+            os.unlink(capture_path)
         except Exception:
             pass
 
-    # Janeway revision key if available, else attachment-history + captured digest
-    revision_key = None
-    for attr in ("version", "revision", "revision_id", "date_last_modified", "last_modified"):
-        v = getattr(article, attr, None)
-        if v is not None:
-            revision_key = str(v); break
-    if revision_key is None:
-        revision_key = sha256  # attachment-history + captured digest fallback
-    host_revision_id = f"janeway-rev-{revision_key}-{sha256[:16]}"
-
-    verification_context = kw.get("verification_context", {
-        "engine": "fair-bioheaders-tools", "engine_version": "0.5.0", "abi": "0.5",
-        "journal": journal_id, "article": article_id, "sha256": sha256,
-    })
-
-    submission, _ = RouteSubmission.objects.get_or_create(
-        surface=surface, host_object_id=host_object_id, host_revision_id=host_revision_id,
-        defaults=dict(
-            route=ROUTE_FORM, metadata_source=METADATA_EMBEDDED, connection_mode=CONNECTION_LOCAL,
-            attachment_owner=owner, source_object_id=f"janeway-file-{getattr(carrier,'pk','')}",
-            source_revision_id=host_revision_id, source_sha256=sha256, source_size_bytes=size,
-            source_attachment_ref=attachment.reference, source_media_type="application/octet-stream",
-        ),
-    )
     binding = {
         "article": article_id, "journal": journal_id, "host_object_id": host_object_id,
         "host_revision_id": host_revision_id, "revision_key": revision_key,
