@@ -192,7 +192,7 @@ class JanewayAdapterTests(TestCase):
             first=lambda: articles[pk] if articles[pk].journal == journal else None
         )
         user = SimpleNamespace(
-            is_authenticated=True, has_perm=lambda perm, obj=None: obj is None or obj is granted,
+            is_authenticated=True, has_perm=lambda perm, obj=None: obj is granted,
         )
         factory = RequestFactory()
         handlers = [(views.fh_download, factory.get, ("yaml", "rev")),
@@ -209,6 +209,57 @@ class JanewayAdapterTests(TestCase):
                 self.assertEqual(handler(request, other.pk, *args).status_code, 403)
             request.journal = first
             self.assertEqual(views.fh_invalidate(request, granted.pk).status_code, 200)
+
+    def test_native_handlers_accept_global_grants_only_after_journal_lookup(self):
+        import sys
+        from unittest.mock import Mock
+        from django.http import Http404
+        from django.test import RequestFactory
+        from fair_bioheaders_janeway.routes import views
+        from fair_bioheaders_janeway.routes.permissions import (
+            PERM_MANAGE_VERIFICATION,
+            PERM_VIEW_EVIDENCE,
+        )
+
+        journal = SimpleNamespace(pk=7)
+        other_journal = SimpleNamespace(pk=8)
+        article = SimpleNamespace(
+            pk=42, journal=journal, owner=None, author_accounts=Mock(),
+        )
+        article.author_accounts.filter.return_value.exists.return_value = False
+        manager = Mock()
+        manager.filter.side_effect = lambda pk, journal: SimpleNamespace(
+            first=lambda: article if (pk, journal) == (article.pk, article.journal) else None
+        )
+        factory = RequestFactory()
+        submission = Mock(host_revision_id="rev", source_sha256="digest")
+        artifact = SimpleNamespace(content=b"{}", filename="metadata.json", media_type="application/json")
+        cases = (
+            (views.fh_download, factory.get, ("json", "rev"), PERM_VIEW_EVIDENCE),
+            (views.fh_approve, factory.post, (), PERM_MANAGE_VERIFICATION),
+            (views.fh_invalidate, factory.post, (), PERM_MANAGE_VERIFICATION),
+        )
+        with (
+            patch.dict(sys.modules, {"submission.models": SimpleNamespace(Article=SimpleNamespace(objects=manager))}),
+            patch.object(views, "resolve_approved_revision", return_value=(submission, {})),
+            patch.object(views, "resolve_verified_revision", return_value=submission),
+            patch.object(views, "_is_public_revision", return_value=True),
+            patch.object(views, "_has_current_verification", return_value=True),
+            patch("fair_bioheaders_janeway.routes.article.build_download_artifact", return_value=artifact),
+        ):
+            for handler, method, args, permission in cases:
+                with self.subTest(handler=handler.__name__):
+                    request = method("/")
+                    request.user = SimpleNamespace(
+                        is_authenticated=True, pk=1, username="editor",
+                        has_perm=lambda perm, obj=None: obj is None and perm == f"fhj_routes.{permission}",
+                    )
+                    for unscoped in (None, other_journal):
+                        request.journal = unscoped
+                        with self.assertRaisesMessage(Http404, "article not found"):
+                            handler(request, article.pk, *args)
+                    request.journal = journal
+                    self.assertEqual(handler(request, article.pk, *args).status_code, 200)
 
     def test_download_refuses_a_superseded_link(self):
         import sys

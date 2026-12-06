@@ -212,7 +212,7 @@ def fh_download(request, article_id: int, fmt: str, revision: str):
     article = _article_in_journal(Article, article_id, journal)
     if article is None:
         raise Http404("article not found")
-    # enforce object-scoped evidence permission BEFORE any read/capture/update
+    # Check the evidence grant after resolving the article in the request journal.
     if not _user_has_perm(user, PERM_VIEW_EVIDENCE, article):
         return HttpResponseForbidden("unauthorized")
     resolved = resolve_approved_revision(article, journal)
@@ -237,7 +237,7 @@ def fh_download(request, article_id: int, fmt: str, revision: str):
 def fh_approve(request, article_id: int):
     """Editor approves currently-verified revision; separate approver decision.
     Only a worker receipt bound to captured revision can establish verification.
-    Article+journal scoped; object perm before any update."""
+    Check the management grant before updating the journal-scoped article."""
     from django.http import JsonResponse
     from submission.models import Article
     from .permissions import PERM_MANAGE_VERIFICATION
@@ -275,7 +275,7 @@ def fh_approve(request, article_id: int):
 @require_POST
 def fh_invalidate(request, article_id: int):
     """Criterion-3: replacement/context/metadata change invalidates; late job can't restore.
-    Article+journal scoped; object perm; NOT update-by-host-id alone."""
+    Check the management grant before invalidating the journal-scoped article."""
     from django.http import JsonResponse
     from submission.models import Article
     from .permissions import PERM_MANAGE_VERIFICATION
