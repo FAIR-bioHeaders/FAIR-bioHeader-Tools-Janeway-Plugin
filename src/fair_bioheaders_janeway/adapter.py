@@ -533,7 +533,6 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
             attachment_owner=owner, source_object_id=f"janeway-file-{getattr(carrier,'pk','')}",
             source_revision_id=host_revision_id, source_sha256=sha256, source_size_bytes=size,
             source_attachment_ref=attachment.reference, source_media_type="application/octet-stream",
-            verification_status=STATUS_PASS,
         ),
     )
     binding = {
