@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from django.conf import settings
 from django.http import FileResponse, Http404, HttpResponse, HttpResponseForbidden
-from django.views.decorators.http import require_GET
+from django.views.decorators.http import require_GET, require_POST
 
 from .article import ArticleRenderError, build_download_artifact, render_article_html
 from .models import RouteSubmission
@@ -22,12 +22,124 @@ from .permissions import PERM_VIEW_EVIDENCE
 from .source import SourceUnavailable, metadata_snapshot, source_snapshot
 
 
+def _has_current_verification(submission: RouteSubmission) -> bool:
+    from ..contract import CONTRACT_VERSION
+    from .enums import STATUS_PASS
+
+    if submission.verification_status != STATUS_PASS:
+        return False
+    record = submission.verification_records.order_by("-created_at").first()
+    if (
+        record is None
+        or record.overall != STATUS_PASS
+        or record.stale
+        or record.contract_version != CONTRACT_VERSION
+        or record.surface != submission.surface
+        or record.source_sha256 != submission.source_sha256
+        or record.source_size_bytes != submission.source_size_bytes
+        or not record.request_id
+    ):
+        return False
+    result = record.result_json
+    if not isinstance(result, dict):
+        return False
+    source = result.get("source")
+    observed = result.get("source_observed")
+    layers = result.get("layers")
+    statuses = {
+        layer.get("name"): layer.get("status")
+        for layer in layers
+        if isinstance(layer, dict)
+    } if isinstance(layers, list) else {}
+    return bool(
+        result.get("overall") == STATUS_PASS
+        and not result.get("stale")
+        and not result.get("errors")
+        and isinstance(source, dict)
+        and source.get("sha256") == submission.source_sha256
+        and source.get("size_bytes") == submission.source_size_bytes
+        and source.get("object_id") == submission.source_object_id
+        and source.get("revision_id") == submission.source_revision_id
+        and isinstance(observed, dict)
+        and observed.get("sha256") == submission.source_sha256
+        and observed.get("size_bytes") == submission.source_size_bytes
+        and statuses.get("source_identity") == STATUS_PASS
+        and statuses.get("schema") == STATUS_PASS
+        and statuses.get("integrity") == STATUS_PASS
+        and not any(status in {"fail", "error"} for status in statuses.values())
+    )
+
+
+def _is_published(article) -> bool:
+    try:
+        from submission.models import STAGE_PUBLISHED
+    except ImportError:
+        return False
+    return article.stage == STAGE_PUBLISHED and article.is_published
+
+
+def _is_public_revision(article, submission: RouteSubmission) -> bool:
+    from .enums import STATUS_PASS
+
+    return (
+        _is_published(article)
+        and submission.approval_status == STATUS_PASS
+        and _has_current_verification(submission)
+    )
+
+
+def _journal_id(journal) -> str:
+    return str(journal.pk) if getattr(journal, "pk", None) is not None else ""
+
+
+def _article_in_journal(Article, article_id, journal):
+    if not _journal_id(journal):
+        return None
+    return Article.objects.filter(pk=article_id, journal=journal).first()
+
+
+def _user_has_perm(user, perm, obj):
+    if not user.is_authenticated:
+        return False
+    if user.has_perm(perm, obj) or user.has_perm("fhj_routes." + perm, obj):
+        return True
+    editors = getattr(obj, "editor_list", None)
+    return bool(editors and user in editors())
+
+
+def resolve_verified_revision(article, journal):
+    journal_id = _journal_id(journal)
+    if not journal_id or journal_id != _journal_id(article.journal):
+        return None
+    submission = RouteSubmission.objects.filter(
+        surface="journal", journal_id=journal_id, host_object_id=f"janeway-article-{article.pk}",
+    ).order_by("-created_at", "-pk").first()
+    if submission and _has_current_verification(submission):
+        return submission
+    return None
+
+
+def resolve_approved_revision(article, journal):
+    from .enums import STATUS_PASS
+    sub = resolve_verified_revision(article, journal)
+    if sub is not None and sub.approval_status == STATUS_PASS and _has_current_verification(sub):
+        binding = {
+            'article': str(getattr(article, 'pk', '')), 'journal': _journal_id(journal),
+            'host_object_id': sub.host_object_id, 'host_revision_id': sub.host_revision_id,
+            'captured_sha256': sub.source_sha256, 'captured_size': sub.source_size_bytes,
+            'attachment_reference': sub.source_attachment_ref, 'attachment_owner': sub.attachment_owner,
+            'verification_context': sub.verification_context, 'original_untouched': True, 'read_only': True,
+        }
+        return sub, binding
+    return None
+
+
 @require_GET
 def article_demo(request, submission_id: int):
     if not getattr(settings, "FHJ_ENABLE_ARTICLE_DEMO", False):
         raise Http404("article demo disabled")
     user = getattr(request, "user", None)
-    if not user or not user.is_authenticated or not user.has_perm(PERM_VIEW_EVIDENCE):
+    if not user or not user.is_authenticated or not (user.has_perm(PERM_VIEW_EVIDENCE) or user.has_perm("fhj_routes." + PERM_VIEW_EVIDENCE)):
         return HttpResponseForbidden("Evidence access required")
     try:
         submission = RouteSubmission.objects.get(pk=submission_id)
@@ -78,3 +190,112 @@ def article_demo(request, submission_id: int):
             str(exc), status=400, content_type="text/plain; charset=utf-8"
         )
     return HttpResponse(html, content_type="text/html; charset=utf-8")
+
+
+@require_GET
+def fh_download(request, article_id: int, fmt: str, revision: str):
+    """Serve artifact for same approved verified revision; NO recapture/writes."""
+    from submission.models import Article
+    from .article import ArticleRenderError, build_download_artifact
+    from .permissions import PERM_VIEW_EVIDENCE
+
+    if fmt not in {"yaml", "json", "header"}:
+        raise Http404("unsupported download format")
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return HttpResponseForbidden("unauthorized")
+    journal = getattr(request, "journal", None)
+    article = _article_in_journal(Article, article_id, journal)
+    if article is None:
+        raise Http404("article not found")
+    # enforce object-scoped evidence permission BEFORE any read/capture/update
+    if not _user_has_perm(user, PERM_VIEW_EVIDENCE, article):
+        return HttpResponseForbidden("unauthorized")
+    resolved = resolve_approved_revision(article, journal)
+    if resolved is None:
+        raise Http404("approved public revision not found")
+    submission, _binding = resolved
+    if submission.host_revision_id != revision or not _is_public_revision(article, submission):
+        raise Http404("approved public revision not found")
+    try:
+        artifact = build_download_artifact(submission, fmt)
+    except ArticleRenderError as exc:
+        raise Http404("download unavailable") from exc
+    except Exception as exc:
+        raise Http404("download unavailable") from exc
+    resp = HttpResponse(artifact.content, content_type=artifact.media_type)
+    resp["Content-Disposition"] = f'attachment; filename="{artifact.filename}"'
+    resp["Content-Length"] = str(len(artifact.content))
+    return resp
+
+
+@require_POST
+def fh_approve(request, article_id: int):
+    """Editor approves currently-verified revision; separate approver decision.
+    Only a worker receipt bound to captured revision can establish verification.
+    Article+journal scoped; object perm before any update."""
+    from django.http import JsonResponse
+    from submission.models import Article
+    from .permissions import PERM_MANAGE_VERIFICATION
+    from .enums import STATUS_PASS
+
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return HttpResponseForbidden("unauthorized")
+    journal = getattr(request, "journal", None)
+    article = _article_in_journal(Article, article_id, journal)
+    if article is None:
+        raise Http404("article not found")
+    if not _user_has_perm(user, PERM_MANAGE_VERIFICATION, article):
+        return HttpResponseForbidden("not an authorized editor")
+    if article.owner == user or article.author_accounts.filter(pk=user.pk).exists():
+        return HttpResponseForbidden("author cannot approve own submission")
+    submission = resolve_verified_revision(article, journal)
+    if submission is None or not _has_current_verification(submission):
+        return HttpResponseForbidden("a current worker verification receipt bound to captured revision is required")
+    binding = {
+        "host_revision_id": submission.host_revision_id,
+        "captured_sha256": submission.source_sha256,
+    }
+    submission.approval_status = STATUS_PASS
+    submission.approval_detail = (
+        f"approved verified revision {binding['host_revision_id']}; "
+        f"approver={user.username or user.pk}; separate-approver-decision"
+    )
+    submission.save(update_fields=["approval_status", "approval_detail", "updated_at"])
+    return JsonResponse({"approved": True, "revision": binding["host_revision_id"],
+                         "sha256": binding["captured_sha256"],
+                         "approver": user.username or str(user.pk)})
+
+
+@require_POST
+def fh_invalidate(request, article_id: int):
+    """Criterion-3: replacement/context/metadata change invalidates; late job can't restore.
+    Article+journal scoped; object perm; NOT update-by-host-id alone."""
+    from django.http import JsonResponse
+    from submission.models import Article
+    from .permissions import PERM_MANAGE_VERIFICATION
+    from .enums import STATUS_INVALIDATED
+
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return HttpResponseForbidden("unauthorized")
+    journal = getattr(request, "journal", None)
+    article = _article_in_journal(Article, article_id, journal)
+    if article is None:
+        raise Http404("article not found")
+    if not _user_has_perm(user, PERM_MANAGE_VERIFICATION, article):
+        return HttpResponseForbidden("not an authorized editor")
+    change = request.POST.get("change", "replacement")
+    article_id_str = str(getattr(article, "pk", article_id))
+    host_object_id = f"janeway-article-{article_id_str}"
+    jid = _journal_id(journal)
+    qs = RouteSubmission.objects.filter(surface="journal", host_object_id=host_object_id, journal_id=jid)
+    n = 0
+    for sub in qs:
+        sub.mark_invalidated(change)
+        sub.save(update_fields=["verification_status", "verification_detail", "approval_status",
+                                 "approval_detail", "optional_verified_badge_status",
+                                 "table_status", "download_status", "table_detail", "download_detail", "updated_at"])
+        n += 1
+    return JsonResponse({"invalidated": n, "change": change, "status": STATUS_INVALIDATED})

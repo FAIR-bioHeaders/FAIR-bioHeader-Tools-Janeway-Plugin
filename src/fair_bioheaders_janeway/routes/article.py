@@ -337,6 +337,11 @@ def build_download_artifact(submission: RouteSubmission, fmt: str) -> DownloadAr
             media_type="text/plain",
             content=content,
             label="Download FH* header (file-bound)",
+            # Honest scope (c): `fmt=header` returns the connected carrier's
+            # OWN header bytes OR shared canonical rendering of approved values
+            # preserving the declared checksum; NOT re-derived. Shared Rust
+            # `microdata_export` powers table-derived YAML/JSON; Rust
+            # `microdata_embed` is available + tested but NOT routed here.
         )
 
     raise ArticleRenderError(f"unsupported download format: {fmt}")
@@ -591,3 +596,38 @@ def render_article_html(
   </main>
 </body>
 </html>"""
+
+
+def render_article_sidebar_fragment(
+    submission: RouteSubmission,
+    *,
+    yaml_url: str,
+    json_url: str,
+    header_url: str,
+) -> str:
+    """Render only the public metadata table and revision-bound downloads."""
+    header_link = ""
+    if submission.source_attachment_ref:
+        header_link = (
+            '<li><a href="'
+            + html.escape(header_url, quote=True)
+            + '">Download FH* header</a></li>'
+        )
+    return (
+        '<section class="fh-sidebar" aria-label="FAIR bioHeaders metadata">'
+        "<style>"
+        ".fh-sidebar .fh-metadata-table table{border-collapse:collapse;width:100%}"
+        ".fh-sidebar .fh-metadata-table th,.fh-sidebar .fh-metadata-table td"
+        "{border:1px solid #ccc;padding:.4rem;text-align:left;vertical-align:top}"
+        "</style>"
+        + render_metadata_microdata_table(submission)
+        + '<nav class="fh-sidebar-downloads" aria-label="Metadata downloads"><ul>'
+        + '<li><a href="'
+        + html.escape(yaml_url, quote=True)
+        + '">Download metadata (YAML)</a></li>'
+        + '<li><a href="'
+        + html.escape(json_url, quote=True)
+        + '">Download metadata (JSON)</a></li>'
+        + header_link
+        + "</ul></nav></section>"
+    )

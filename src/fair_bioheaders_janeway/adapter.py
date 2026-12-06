@@ -412,3 +412,296 @@ def normalized_request_pair(
         "journal": build_request(surface="journal", request_id=f"{request_id_prefix}-journal", **common),
         "preprint": build_request(surface="preprint", request_id=f"{request_id_prefix}-preprint", **common),
     }
+
+
+# --- Janeway native article integration (article_sidebar) ---------------
+def janeway_article_to_routesubmission(article, journal=None, **kw):
+    """Adapter (plugin repo): map a Janeway `Article` to my `RouteSubmission`,
+    bound to article + journal + immutable captured attachment revision +
+    checked digest + verification context.
+
+    Supply the captured `host_revision_id` as `expected_host_revision` when
+    applying a worker result. An identical retry on its resulting head is idempotent.
+
+    Binding recorded in `binding`. Article id + journal id; my immutable
+    captured attachment + checked sha256 + `host_revision_id`. If Janeway has
+    no revision key, fall back to **attachment history + captured digest**
+    (documented in `binding['revision_key']`). NOT a silent render of nothing:
+    raises if no supported approved embedded FH* source can be bound.
+    """
+    import hashlib
+
+    from django.conf import settings
+
+    from .routes.enums import CONNECTION_LOCAL, METADATA_EMBEDDED, ROUTE_FORM
+    from .routes.models import RouteSubmission
+    from .routes.storage import (
+        DEFAULT_MAX_BYTES,
+        get_attachment_store,
+        host_submission_key,
+        safe_component,
+    )
+
+    journal = journal or getattr(article, "journal", None)
+    article_id = str(getattr(article, "pk", None) or getattr(article, "id", ""))
+    journal_id = str(getattr(journal, "pk", None) or getattr(journal, "id", "") or "")
+    if not journal_id or not article_id:
+        raise ValueError("missing Janeway journal or article id; cannot bind revision")
+
+    # Choose the connected FH* carrier: manuscript first, then source_files.
+    manuscripts = list(article.manuscript_files.all()) if hasattr(article, "manuscript_files") else []
+    sources = list(article.source_files.all()) if hasattr(article, "source_files") else []
+    files = manuscripts + sources
+    carrier = kw.get("file")
+    if carrier is None:
+        # prefer an embedded-FHR FASTA
+        for f in files:
+            name = getattr(f, "original_filename", "") or getattr(f, "name", "") or ""
+            if name.lower().endswith((".fasta", ".fa", ".fhr", ".fhr.fasta", ".fna")) or not files:
+                carrier = f
+                break
+        carrier = carrier or (files[0] if files else None)
+    if carrier is None:
+        raise ValueError("no connected file to bind; cannot render FH* table")
+
+    # Capture to a bounded temporary file while hashing; never materialize an
+    # upload in memory before the attachment store can enforce its limit.
+    if callable(getattr(carrier, "get_file_path", None)):
+        upload_path = carrier.get_file_path(article)
+    else:
+        upload_path = getattr(carrier, "file", None) or getattr(carrier, "path", None)
+    upload_path = str(upload_path or "")
+    if not upload_path:
+        # Janeway core.File: resolve uuid_filename under MEDIA_ROOT
+        uuid_name = getattr(carrier, "uuid_filename", "") or ""
+        if uuid_name:
+            candidate = os.path.join(getattr(settings, "MEDIA_ROOT", ""), uuid_name)
+            if os.path.isfile(candidate):
+                upload_path = candidate
+            elif os.path.isfile(uuid_name):
+                upload_path = uuid_name
+    source_filename = getattr(carrier, "original_filename", "") or getattr(carrier, "name", "") or "artifact"
+    store = get_attachment_store()
+    max_bytes = int(
+        getattr(store, "max_bytes", getattr(settings, "FHJ_ATTACHMENT_MAX_BYTES", DEFAULT_MAX_BYTES))
+    )
+    if max_bytes <= 0:
+        raise ValueError("the connected file size limit must be positive")
+
+    stream = None
+    close_stream = False
+    if upload_path:
+        stream = open(upload_path, "rb")
+        close_stream = True
+    else:
+        file_object = getattr(carrier, "file", None)
+        if file_object is not None and hasattr(file_object, "read"):
+            if hasattr(file_object, "open"):
+                file_object.open()
+            stream = file_object
+    if stream is None:
+        raise ValueError("could not read connected file bytes")
+
+    digest = hashlib.sha256()
+    size = 0
+    capture_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".capture", delete=False) as captured:
+            capture_path = captured.name
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > max_bytes:
+                    raise ValueError("the connected file exceeds the configured size limit")
+                digest.update(chunk)
+                captured.write(chunk)
+        sha256 = digest.hexdigest()
+    except Exception:
+        if capture_path:
+            try:
+                os.unlink(capture_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        if close_stream:
+            stream.close()
+
+    surface = kw.get("surface", "journal")
+    host_object_id = f"janeway-article-{article_id}"
+    key = host_submission_key(surface, host_object_id)
+    verification_context = None
+    worker_result = kw.get("verification_result")
+    if worker_result is not None:
+        if not isinstance(worker_result, VerificationResult):
+            os.unlink(capture_path)
+            raise ValueError("verification_result must be an evaluated worker result")
+        observed_source = worker_result.source_observed
+        if (
+            worker_result.source.get("sha256") != sha256
+            or worker_result.source.get("size_bytes") != size
+            or observed_source is None
+            or observed_source.sha256 != sha256
+            or observed_source.size_bytes != size
+        ):
+            os.unlink(capture_path)
+            raise ValueError("verification result does not match the captured article bytes")
+        verification_context = {
+            "contract_version": worker_result.contract_version,
+            "overall": worker_result.overall,
+            "provenance": worker_result.provenance,
+            "context": worker_result.context,
+        }
+    revision_key = next(
+        (
+            str(getattr(article, attr))
+            for attr in ("version", "revision", "revision_id", "date_last_modified", "last_modified")
+            if getattr(article, attr, None) is not None
+        ),
+        sha256,
+    )
+    source_object_id = f"janeway-file-{carrier.pk}"
+    source_identity = json.dumps(
+        [journal_id, article_id, source_object_id, revision_key, sha256],
+        separators=(",", ":"),
+    )
+    source_prefix = "janeway-source-" + hashlib.sha256(source_identity.encode()).hexdigest() + "-"
+
+    reference = f"janeway-article-{article_id}-{sha256[:16]}"
+    try:
+        candidate_owner = safe_component(kw.get("owner") or store.new_owner(), "owner")
+        from django.db import models, transaction
+        with transaction.atomic():
+            # Serialize selections even before an article has its first submission.
+            if isinstance(article, models.Model):
+                type(article)._base_manager.select_for_update().get(pk=article.pk)
+            revisions = RouteSubmission.objects.filter(
+                journal_id=journal_id, surface=surface, host_object_id=host_object_id,
+            )
+            current = revisions.select_for_update().order_by("-pk").first()
+            same_source = (
+                current is not None and current.verification_status != "invalidated"
+                and current.source_revision_id.startswith(source_prefix)
+            )
+            predecessor = current.pk if current is not None else 0
+            source_revision = current.source_revision_id if same_source else f"{source_prefix}{predecessor}"
+            expected_revision = kw.get("expected_host_revision")
+            parent_revision = expected_revision if worker_result is not None else (
+                current.host_revision_id if current else ""
+            )
+            identity = json.dumps([source_revision, verification_context, parent_revision],
+                                  sort_keys=True, separators=(",", ":"))
+            next_revision = "janeway-rev-" + hashlib.sha256(identity.encode()).hexdigest()
+            repeat_receipt = False
+            if worker_result is not None:
+                if (
+                    not same_source or worker_result.stale or worker_result.surface != surface
+                    or worker_result.source.get("object_id") != source_object_id
+                    or worker_result.source.get("revision_id") != source_revision
+                ):
+                    raise ValueError("verification receipt belongs to a different or stale source revision")
+                if not expected_revision:
+                    raise ValueError("expected_host_revision from worker dispatch is required")
+                latest_receipt = current.verification_records.order_by("-pk").first()
+                repeat_receipt = (
+                    current.host_revision_id in (expected_revision, next_revision)
+                    and latest_receipt is not None and not latest_receipt.stale
+                    and latest_receipt.request_id == worker_result.request_id
+                    and latest_receipt.result_json == worker_result.to_dict()
+                )
+                if expected_revision != current.host_revision_id and not repeat_receipt:
+                    raise ValueError("worker dispatch belongs to a superseded context")
+                if revisions.exclude(pk=current.pk).filter(
+                    source_revision_id=source_revision, verification_context=verification_context,
+                    verification_records__request_id=worker_result.request_id,
+                ).exists():
+                    raise ValueError("verification receipt belongs to a superseded context")
+
+            if same_source and (worker_result is None or current.verification_context == verification_context):
+                host_revision_id = current.host_revision_id
+            else:
+                host_revision_id = next_revision
+            submission, created = RouteSubmission.objects.get_or_create(
+                surface=surface,
+                host_object_id=host_object_id,
+                host_revision_id=host_revision_id,
+                journal_id=journal_id,
+                defaults=dict(
+                    route=ROUTE_FORM,
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    verification_context=verification_context,
+                    attachment_owner=candidate_owner,
+                    source_object_id=source_object_id,
+                    source_revision_id=source_revision,
+                    source_sha256=sha256,
+                    source_size_bytes=size,
+                    source_attachment_ref=reference,
+                    source_media_type="application/octet-stream",
+                ),
+            )
+            owner = safe_component(submission.attachment_owner or candidate_owner, "owner")
+            if not submission.attachment_owner:
+                submission.attachment_owner = owner
+                submission.save(update_fields=["attachment_owner", "updated_at"])
+            attachment = store.register(
+                owner=owner,
+                reference=reference,
+                actor_id=kw.get("actor_id", "adapter"),
+                submission_key=key,
+                upload_path=capture_path,
+                filename=source_filename,
+            )
+            # Only a worker receipt bound to captured revision can establish
+            # verification. Persist revision-bound FHVerificationRecord.
+            if worker_result is not None and not repeat_receipt:
+                from .routes.models import FHVerificationRecord
+                wr = worker_result
+                src = wr.source or {}
+                ctx_obs = wr.context_observed
+                ctx_sha = (ctx_obs.sha256 if ctx_obs else "")
+                ctx_size = (ctx_obs.size_bytes if ctx_obs else None)
+                result_json = wr.to_dict()
+                FHVerificationRecord.objects.create(
+                    submission=submission,
+                    contract_version=wr.contract_version,
+                    request_id=wr.request_id,
+                    surface=wr.surface,
+                    source_sha256=src.get("sha256", sha256),
+                    source_size_bytes=src.get("size_bytes", size),
+                    context_sha256=ctx_sha or "",
+                    context_size_bytes=ctx_size,
+                    overall=wr.overall,
+                    stale=bool(wr.stale),
+                    result_json=result_json,
+                    errors=wr.errors,
+                )
+                submission.verification_status = wr.overall
+                submission.verification_detail = f"worker receipt {wr.request_id}"
+                submission.save(update_fields=["verification_status", "verification_detail", "updated_at"])
+            if created:
+                previous = RouteSubmission.objects.select_for_update().filter(
+                    journal_id=journal_id, surface=surface, host_object_id=host_object_id,
+                    pk__lt=submission.pk,
+                ).exclude(verification_status="invalidated")
+                for prior in previous:
+                    prior.mark_invalidated("superseded Janeway revision")
+                    prior.save()
+                    prior.verification_records.update(stale=True)
+    finally:
+        try:
+            os.unlink(capture_path)
+        except Exception:
+            pass
+
+    binding = {
+        "article": article_id, "journal": journal_id, "host_object_id": host_object_id,
+        "host_revision_id": host_revision_id, "revision_key": revision_key,
+        "revision_key_source": "janeway" if revision_key != sha256 else "attachment-history+captured-digest",
+        "captured_sha256": sha256, "captured_size": size, "attachment_reference": attachment.reference,
+        "attachment_owner": owner, "verification_context": submission.verification_context,
+        "original_untouched": True,
+    }
+    return submission, binding

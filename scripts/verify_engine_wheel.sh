@@ -9,6 +9,7 @@ VER="${1:?engine version required}"
 OUTDIR="${2:?outdir required}"
 PYTHON="${3:-python}"
 ENGINE="fair-bioheaders-tools"
+WHEEL_NAME="fair_bioheaders_tools"
 BASE_URL="https://github.com/FAIR-bioHeaders/FAIR-bioHeaders-Tools/releases/download/core-v${VER}"
 
 mkdir -p "$OUTDIR"
