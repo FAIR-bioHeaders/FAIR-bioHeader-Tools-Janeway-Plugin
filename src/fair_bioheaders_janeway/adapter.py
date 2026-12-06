@@ -420,6 +420,9 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
     bound to article + journal + immutable captured attachment revision +
     checked digest + verification context.
 
+    Supply the captured `host_revision_id` as `expected_host_revision` when
+    applying a worker result. An identical retry on its resulting head is idempotent.
+
     Binding recorded in `binding`. Article id + journal id; my immutable
     captured attachment + checked sha256 + `host_revision_id`. If Janeway has
     no revision key, fall back to **attachment history + captured digest**
@@ -564,22 +567,62 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
         [journal_id, article_id, source_object_id, revision_key, sha256],
         separators=(",", ":"),
     )
-    source_revision = "janeway-source-" + hashlib.sha256(source_identity.encode()).hexdigest()
-    if worker_result is not None and (
-        worker_result.surface != surface
-        or worker_result.source.get("object_id") != source_object_id
-        or worker_result.source.get("revision_id") != source_revision
-    ):
-        os.unlink(capture_path)
-        raise ValueError("verification receipt belongs to a different source revision")
-    identity = json.dumps([source_revision, verification_context], sort_keys=True, separators=(",", ":"))
-    host_revision_id = f"janeway-rev-{hashlib.sha256(identity.encode()).hexdigest()}"
+    source_prefix = "janeway-source-" + hashlib.sha256(source_identity.encode()).hexdigest() + "-"
 
     reference = f"janeway-article-{article_id}-{sha256[:16]}"
     try:
         candidate_owner = safe_component(kw.get("owner") or store.new_owner(), "owner")
-        from django.db import transaction
+        from django.db import models, transaction
         with transaction.atomic():
+            # Serialize selections even before an article has its first submission.
+            if isinstance(article, models.Model):
+                type(article)._base_manager.select_for_update().get(pk=article.pk)
+            revisions = RouteSubmission.objects.filter(
+                journal_id=journal_id, surface=surface, host_object_id=host_object_id,
+            )
+            current = revisions.select_for_update().order_by("-pk").first()
+            same_source = (
+                current is not None and current.verification_status != "invalidated"
+                and current.source_revision_id.startswith(source_prefix)
+            )
+            predecessor = current.pk if current is not None else 0
+            source_revision = current.source_revision_id if same_source else f"{source_prefix}{predecessor}"
+            expected_revision = kw.get("expected_host_revision")
+            parent_revision = expected_revision if worker_result is not None else (
+                current.host_revision_id if current else ""
+            )
+            identity = json.dumps([source_revision, verification_context, parent_revision],
+                                  sort_keys=True, separators=(",", ":"))
+            next_revision = "janeway-rev-" + hashlib.sha256(identity.encode()).hexdigest()
+            repeat_receipt = False
+            if worker_result is not None:
+                if (
+                    not same_source or worker_result.stale or worker_result.surface != surface
+                    or worker_result.source.get("object_id") != source_object_id
+                    or worker_result.source.get("revision_id") != source_revision
+                ):
+                    raise ValueError("verification receipt belongs to a different or stale source revision")
+                if not expected_revision:
+                    raise ValueError("expected_host_revision from worker dispatch is required")
+                latest_receipt = current.verification_records.order_by("-pk").first()
+                repeat_receipt = (
+                    current.host_revision_id in (expected_revision, next_revision)
+                    and latest_receipt is not None and not latest_receipt.stale
+                    and latest_receipt.request_id == worker_result.request_id
+                    and latest_receipt.result_json == worker_result.to_dict()
+                )
+                if expected_revision != current.host_revision_id and not repeat_receipt:
+                    raise ValueError("worker dispatch belongs to a superseded context")
+                if revisions.exclude(pk=current.pk).filter(
+                    source_revision_id=source_revision, verification_context=verification_context,
+                    verification_records__request_id=worker_result.request_id,
+                ).exists():
+                    raise ValueError("verification receipt belongs to a superseded context")
+
+            if same_source and (worker_result is None or current.verification_context == verification_context):
+                host_revision_id = current.host_revision_id
+            else:
+                host_revision_id = next_revision
             submission, created = RouteSubmission.objects.get_or_create(
                 surface=surface,
                 host_object_id=host_object_id,
@@ -613,11 +656,10 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
             )
             # Only a worker receipt bound to captured revision can establish
             # verification. Persist revision-bound FHVerificationRecord.
-            if worker_result is not None:
+            if worker_result is not None and not repeat_receipt:
                 from .routes.models import FHVerificationRecord
                 wr = worker_result
                 src = wr.source or {}
-                obs = wr.source_observed
                 ctx_obs = wr.context_observed
                 ctx_sha = (ctx_obs.sha256 if ctx_obs else "")
                 ctx_size = (ctx_obs.size_bytes if ctx_obs else None)
@@ -659,7 +701,7 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
         "host_revision_id": host_revision_id, "revision_key": revision_key,
         "revision_key_source": "janeway" if revision_key != sha256 else "attachment-history+captured-digest",
         "captured_sha256": sha256, "captured_size": size, "attachment_reference": attachment.reference,
-        "attachment_owner": owner, "verification_context": verification_context,
+        "attachment_owner": owner, "verification_context": submission.verification_context,
         "original_untouched": True,
     }
     return submission, binding

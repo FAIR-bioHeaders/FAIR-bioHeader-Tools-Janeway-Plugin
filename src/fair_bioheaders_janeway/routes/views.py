@@ -75,7 +75,7 @@ def _is_published(article) -> bool:
         from submission.models import STAGE_PUBLISHED
     except ImportError:
         return False
-    return getattr(article, "stage", None) == STAGE_PUBLISHED
+    return article.stage == STAGE_PUBLISHED and article.is_published
 
 
 def _is_public_revision(article, submission: RouteSubmission) -> bool:
@@ -99,9 +99,12 @@ def _article_in_journal(Article, article_id, journal):
 
 
 def _user_has_perm(user, perm, obj):
-    return user.is_authenticated and (
-        user.has_perm(perm, obj) or user.has_perm("fhj_routes." + perm, obj)
-    )
+    if not user.is_authenticated:
+        return False
+    if user.has_perm(perm, obj) or user.has_perm("fhj_routes." + perm, obj):
+        return True
+    editors = getattr(obj, "editor_list", None)
+    return bool(editors and user in editors())
 
 
 def resolve_verified_revision(article, journal):
@@ -245,7 +248,7 @@ def fh_approve(request, article_id: int):
         raise Http404("article not found")
     if not _user_has_perm(user, PERM_MANAGE_VERIFICATION, article):
         return HttpResponseForbidden("not an authorized editor")
-    if getattr(article, "owner", None) == user:
+    if article.owner == user or article.author_accounts.filter(pk=user.pk).exists():
         return HttpResponseForbidden("author cannot approve own submission")
     submission = resolve_verified_revision(article, journal)
     if submission is None or not _has_current_verification(submission):

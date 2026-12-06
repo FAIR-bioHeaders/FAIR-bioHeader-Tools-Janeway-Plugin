@@ -114,10 +114,10 @@ class JanewayAdapterTests(TestCase):
         with self.settings(FHJ_ATTACHMENT_MAX_BYTES=64, FHJ_ATTACHMENT_ROOT=str(self.root / "store")):
             captured, _ = janeway_article_to_routesubmission(article)
             first, first_binding = janeway_article_to_routesubmission(
-                article, verification_result=result("1.0")
+                article, verification_result=result("1.0"), expected_host_revision=captured.host_revision_id
             )
             changed_context, changed_binding = janeway_article_to_routesubmission(
-                article, verification_result=result("2.0")
+                article, verification_result=result("2.0"), expected_host_revision=first.host_revision_id
             )
             changed_journal, journal_binding = janeway_article_to_routesubmission(
                 article_for(carrier, journal_id=8)
@@ -209,3 +209,24 @@ class JanewayAdapterTests(TestCase):
                 self.assertEqual(handler(request, other.pk, *args).status_code, 403)
             request.journal = first
             self.assertEqual(views.fh_invalidate(request, granted.pk).status_code, 200)
+
+    def test_download_refuses_a_superseded_link(self):
+        import sys
+        from unittest.mock import Mock
+        from django.http import Http404
+        from django.test import RequestFactory
+        from fair_bioheaders_janeway.routes import views
+
+        request = RequestFactory().get("/")
+        request.user = SimpleNamespace(is_authenticated=True, has_perm=lambda *_: True)
+        request.journal = SimpleNamespace(pk=7)
+        article = SimpleNamespace(pk=42, journal=request.journal)
+        manager = Mock()
+        manager.filter.return_value.first.return_value = article
+        current = SimpleNamespace(host_revision_id="new-revision")
+        with patch.dict(sys.modules, {"submission.models": SimpleNamespace(Article=SimpleNamespace(objects=manager))}), \
+             patch.object(views, "resolve_approved_revision", return_value=(current, {})), \
+             patch("fair_bioheaders_janeway.routes.article.build_download_artifact") as build:
+            with self.assertRaises(Http404):
+                views.fh_download(request, article.pk, "json", "previous-revision")
+            build.assert_not_called()
