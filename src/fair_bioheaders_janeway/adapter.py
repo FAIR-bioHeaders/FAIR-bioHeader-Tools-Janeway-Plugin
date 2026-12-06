@@ -455,7 +455,10 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
         raise ValueError("no connected file to bind; cannot render FH* table")
 
     # captured attachment bytes (host-owned storage); digest = checked sha256
-    upload_path = getattr(carrier, "self", None) or getattr(carrier, "file", None) or getattr(carrier, "path", None)
+    if callable(getattr(carrier, "get_file_path", None)):
+        upload_path = carrier.get_file_path(article)
+    else:
+        upload_path = getattr(carrier, "file", None) or getattr(carrier, "path", None)
     upload_path = str(upload_path or "")
     if not upload_path:
         # Janeway core.File: resolve uuid_filename under MEDIA_ROOT
