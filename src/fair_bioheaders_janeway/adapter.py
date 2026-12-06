@@ -604,6 +604,34 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
             upload_path=capture_path,
             filename=source_filename,
         )
+        # Only a worker receipt bound to captured revision can establish
+        # verification. Persist revision-bound FHVerificationRecord.
+        if worker_result is not None:
+            from .routes.models import FHVerificationRecord
+            wr = worker_result
+            src = wr.source or {}
+            obs = wr.source_observed
+            ctx_obs = wr.context_observed
+            ctx_sha = (ctx_obs.sha256 if ctx_obs else "")
+            ctx_size = (ctx_obs.size_bytes if ctx_obs else None)
+            result_json = wr.to_dict()
+            FHVerificationRecord.objects.create(
+                submission=submission,
+                contract_version=wr.contract_version,
+                request_id=wr.request_id,
+                surface=wr.surface,
+                source_sha256=src.get("sha256", sha256),
+                source_size_bytes=src.get("size_bytes", size),
+                context_sha256=ctx_sha or "",
+                context_size_bytes=ctx_size,
+                overall=wr.overall,
+                stale=bool(wr.stale),
+                result_json=result_json,
+                errors=wr.errors,
+            )
+            submission.verification_status = wr.overall
+            submission.verification_detail = f"worker receipt {wr.request_id}"
+            submission.save(update_fields=["verification_status", "verification_detail", "updated_at"])
     finally:
         try:
             os.unlink(capture_path)
