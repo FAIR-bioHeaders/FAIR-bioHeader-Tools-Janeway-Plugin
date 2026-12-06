@@ -101,7 +101,11 @@ def _article_in_journal(Article, article_id, journal):
 def _user_has_perm(user, perm, obj):
     if not user.is_authenticated:
         return False
-    if user.has_perm(perm, obj) or user.has_perm("fhj_routes." + perm, obj):
+    app_perm = "fhj_routes." + perm
+    # global grant (model-level) OR object-level; callers scope article+journal first.
+    if user.has_perm(perm) or user.has_perm(app_perm):
+        return True
+    if user.has_perm(perm, obj) or user.has_perm(app_perm, obj):
         return True
     editors = getattr(obj, "editor_list", None)
     return bool(editors and user in editors())
