@@ -20,7 +20,7 @@ def article_sidebar(context, article):
             raise ValueError("no approved public revision")
         article_id = getattr(article, "pk", None) or getattr(article, "id", "")
         urls = {
-            fmt: reverse("fhj_routes:fh_download", args=[article_id, fmt])
+            fmt: reverse("fhj_routes:fh_download", args=[article_id, fmt, submission.host_revision_id])
             for fmt in ("yaml", "json", "header")
         }
         return render_article_sidebar_fragment(

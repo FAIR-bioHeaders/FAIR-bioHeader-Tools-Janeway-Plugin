@@ -88,56 +88,31 @@ def _is_public_revision(article, submission: RouteSubmission) -> bool:
     )
 
 
-def _request_journal(request, article):
-    j = getattr(request, 'journal', None)
-    if j is not None:
-        return j
-    return getattr(article, 'journal', None)
-
-
 def _journal_id(journal) -> str:
-    return str(getattr(journal, 'pk', None) or getattr(journal, 'id', '') or '')
+    return str(journal.pk) if getattr(journal, "pk", None) is not None else ""
 
 
-def _article_in_journal(Article, article_id: int, journal):
-    qs = Article.objects.filter(pk=article_id)
-    if journal is not None:
-        try:
-            qs = qs.filter(journal=journal)
-        except Exception:
-            pass
-    return qs.first()
+def _article_in_journal(Article, article_id, journal):
+    if not _journal_id(journal):
+        return None
+    return Article.objects.filter(pk=article_id, journal=journal).first()
 
 
-def _user_has_perm(user, perm: str, obj=None, request=None) -> bool:
-    app_perm = 'fhj_routes.' + perm
-    if not user or not getattr(user, 'is_authenticated', False):
-        return False
-    global_ok = bool(user.has_perm(perm) or user.has_perm(app_perm))
-    obj_ok = True if obj is None else bool(user.has_perm(perm, obj) or user.has_perm(app_perm, obj))
-    if perm == 'fhj_manage_verification':
-        editor_ok = False
-        journal = _request_journal(request, obj) if request is not None else getattr(obj, 'journal', None)
-        try:
-            if journal is not None and hasattr(user, 'is_editor'):
-                editor_ok = bool(user.is_editor(request, journal=journal))
-        except Exception:
-            editor_ok = False
-        return bool(global_ok or obj_ok or editor_ok)
-    return bool(global_ok or obj_ok)
+def _user_has_perm(user, perm, obj):
+    return user.is_authenticated and (
+        user.has_perm(perm, obj) or user.has_perm("fhj_routes." + perm, obj)
+    )
 
 
 def resolve_verified_revision(article, journal):
-    from .enums import STATUS_PASS
-    article_id = str(getattr(article, 'pk', None) or getattr(article, 'id', ''))
-    host_object_id = f'janeway-article-{article_id}'
-    jid = _journal_id(journal)
-    qs = RouteSubmission.objects.filter(host_object_id=host_object_id, verification_status=STATUS_PASS)
-    if jid:
-        qs = qs.filter(journal_id=jid)
-    for sub in qs.order_by('-created_at', '-pk'):
-        if _has_current_verification(sub):
-            return sub
+    journal_id = _journal_id(journal)
+    if not journal_id or journal_id != _journal_id(article.journal):
+        return None
+    submission = RouteSubmission.objects.filter(
+        surface="journal", journal_id=journal_id, host_object_id=f"janeway-article-{article.pk}",
+    ).order_by("-created_at", "-pk").first()
+    if submission and _has_current_verification(submission):
+        return submission
     return None
 
 
@@ -215,7 +190,7 @@ def article_demo(request, submission_id: int):
 
 
 @require_GET
-def fh_download(request, article_id: int, fmt: str):
+def fh_download(request, article_id: int, fmt: str, revision: str):
     """Serve artifact for same approved verified revision; NO recapture/writes."""
     from submission.models import Article
     from .article import ArticleRenderError, build_download_artifact
@@ -226,18 +201,18 @@ def fh_download(request, article_id: int, fmt: str):
     user = getattr(request, "user", None)
     if not user or not user.is_authenticated:
         return HttpResponseForbidden("unauthorized")
-    journal = _request_journal(request, None)
+    journal = getattr(request, "journal", None)
     article = _article_in_journal(Article, article_id, journal)
     if article is None:
         raise Http404("article not found")
     # enforce object-scoped evidence permission BEFORE any read/capture/update
-    if not _user_has_perm(user, PERM_VIEW_EVIDENCE, obj=article, request=request):
+    if not _user_has_perm(user, PERM_VIEW_EVIDENCE, article):
         return HttpResponseForbidden("unauthorized")
-    resolved = resolve_approved_revision(article, journal or getattr(article, "journal", None))
+    resolved = resolve_approved_revision(article, journal)
     if resolved is None:
         raise Http404("approved public revision not found")
     submission, _binding = resolved
-    if not _is_public_revision(article, submission):
+    if submission.host_revision_id != revision or not _is_public_revision(article, submission):
         raise Http404("approved public revision not found")
     try:
         artifact = build_download_artifact(submission, fmt)
@@ -264,15 +239,15 @@ def fh_approve(request, article_id: int):
     user = getattr(request, "user", None)
     if not user or not user.is_authenticated:
         return HttpResponseForbidden("unauthorized")
-    journal = _request_journal(request, None)
+    journal = getattr(request, "journal", None)
     article = _article_in_journal(Article, article_id, journal)
     if article is None:
         raise Http404("article not found")
-    if not _user_has_perm(user, PERM_MANAGE_VERIFICATION, obj=article, request=request):
+    if not _user_has_perm(user, PERM_MANAGE_VERIFICATION, article):
         return HttpResponseForbidden("not an authorized editor")
     if getattr(article, "owner", None) == user:
         return HttpResponseForbidden("author cannot approve own submission")
-    submission = resolve_verified_revision(article, journal or getattr(article, "journal", None))
+    submission = resolve_verified_revision(article, journal)
     if submission is None or not _has_current_verification(submission):
         return HttpResponseForbidden("a current worker verification receipt bound to captured revision is required")
     binding = {
@@ -302,19 +277,17 @@ def fh_invalidate(request, article_id: int):
     user = getattr(request, "user", None)
     if not user or not user.is_authenticated:
         return HttpResponseForbidden("unauthorized")
-    journal = _request_journal(request, None)
+    journal = getattr(request, "journal", None)
     article = _article_in_journal(Article, article_id, journal)
     if article is None:
         raise Http404("article not found")
-    if not _user_has_perm(user, PERM_MANAGE_VERIFICATION, obj=article, request=request):
+    if not _user_has_perm(user, PERM_MANAGE_VERIFICATION, article):
         return HttpResponseForbidden("not an authorized editor")
     change = request.POST.get("change", "replacement")
     article_id_str = str(getattr(article, "pk", article_id))
     host_object_id = f"janeway-article-{article_id_str}"
-    jid = _journal_id(journal or getattr(article, "journal", None))
-    qs = RouteSubmission.objects.filter(host_object_id=host_object_id)
-    if jid:
-        qs = qs.filter(journal_id=jid)
+    jid = _journal_id(journal)
+    qs = RouteSubmission.objects.filter(surface="journal", host_object_id=host_object_id, journal_id=jid)
     n = 0
     for sub in qs:
         sub.mark_invalidated(change)

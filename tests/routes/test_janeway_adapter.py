@@ -91,8 +91,8 @@ class JanewayAdapterTests(TestCase):
 
         def result(engine_version):
             source = {
-                "object_id": "file-3",
-                "revision_id": "worker-revision",
+                "object_id": captured.source_object_id,
+                "revision_id": captured.source_revision_id,
                 "sha256": content_sha,
                 "size_bytes": self.source.stat().st_size,
                 "path": str(self.source),
@@ -112,6 +112,7 @@ class JanewayAdapterTests(TestCase):
             )
 
         with self.settings(FHJ_ATTACHMENT_MAX_BYTES=64, FHJ_ATTACHMENT_ROOT=str(self.root / "store")):
+            captured, _ = janeway_article_to_routesubmission(article)
             first, first_binding = janeway_article_to_routesubmission(
                 article, verification_result=result("1.0")
             )
@@ -126,6 +127,8 @@ class JanewayAdapterTests(TestCase):
         self.assertNotEqual(first_binding["host_revision_id"], journal_binding["host_revision_id"])
         first.refresh_from_db()
         changed_context.refresh_from_db()
+        self.assertEqual(first.approval_status, "invalidated")
+        self.assertTrue(first.verification_records.get().stale)
         self.assertEqual(first.journal_id, "7")
         self.assertEqual(first.verification_context["provenance"]["engine_version"], "1.0")
         self.assertEqual(changed_context.verification_context["provenance"]["engine_version"], "2.0")
@@ -138,6 +141,7 @@ class JanewayAdapterTests(TestCase):
             metadata_source="embedded",
             connection_mode="local",
             surface="journal",
+            journal_id="7",
             host_object_id="article-42",
             host_revision_id="revision-a",
         )
@@ -170,3 +174,38 @@ class JanewayAdapterTests(TestCase):
         self.assertIn("fh-sidebar-unavailable", html)
         self.assertIn("metadata is unavailable", html)
         self.assertNotIn("Traceback", html)
+
+    def test_native_handlers_enforce_request_journal_and_article_grant(self):
+        import sys
+        from unittest.mock import Mock
+        from django.http import Http404
+        from django.test import RequestFactory
+        from fair_bioheaders_janeway.routes import views
+
+        first = SimpleNamespace(pk=1)
+        second = SimpleNamespace(pk=2)
+        granted = SimpleNamespace(pk=10, journal=first)
+        other = SimpleNamespace(pk=20, journal=second)
+        articles = {10: granted, 20: other}
+        manager = Mock()
+        manager.filter.side_effect = lambda pk, journal: SimpleNamespace(
+            first=lambda: articles[pk] if articles[pk].journal == journal else None
+        )
+        user = SimpleNamespace(
+            is_authenticated=True, has_perm=lambda perm, obj=None: obj is None or obj is granted,
+        )
+        factory = RequestFactory()
+        handlers = [(views.fh_download, factory.get, ("yaml", "rev")),
+                    (views.fh_approve, factory.post, ()), (views.fh_invalidate, factory.post, ())]
+        with patch.dict(sys.modules, {"submission.models": SimpleNamespace(Article=SimpleNamespace(objects=manager))}):
+            for handler, method, args in handlers:
+                request = method("/")
+                request.user = user
+                for journal in (None, first):
+                    request.journal = journal
+                    with self.assertRaises(Http404):
+                        handler(request, other.pk, *args)
+                request.journal = second
+                self.assertEqual(handler(request, other.pk, *args).status_code, 403)
+            request.journal = first
+            self.assertEqual(views.fh_invalidate(request, granted.pk).status_code, 200)

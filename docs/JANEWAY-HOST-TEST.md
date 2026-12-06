@@ -19,7 +19,7 @@ python -m pip install <plugin-wheel> --no-deps                                # 
 ## Run host test (real Janeway HTTP + installed plugin; not a source-tree import)
 ```sh
 JANEWAY_HOST_TEST=1 FHR_FIXTURE=/path/synthetic_embedded_fhr_stamped.fa JOURNAL=fh-test \
-  python -m pytest tests/routes/test_janeway_article_sidebar_host.py
+  python -m pytest -p no:django host_tests/test_janeway_article_sidebar_host.py
 ```
 The test **fails if the hook silently renders nothing** for a valid approved fixture; checks `article_sidebar`, rendered `itemscope`, rendered-table→Rust `microdata_export`, engine `0.5.0`/ABI `0.5`, original attachment bytes intact.
 
@@ -31,10 +31,10 @@ Janeway **v1.8.4 `e24b23bd`**; PostgreSQL **15.20**; `fair-bioheaders-janeway 0.
 
 ## Criterion 4 named test — proper pytest runner on real seeded sandbox
 
-`tests/routes/test_janeway_article_sidebar_host.py::test_hook_renders_not_nothing_and_roundtrip`
+`host_tests/test_janeway_article_sidebar_host.py::test_hook_renders_not_nothing_and_roundtrip`
 is **not skipped** and **FAILS if nothing renders**. Run against a REAL seeded
 Janeway DB, NOT `manage test` (test-DB modeltranslation). Janeway `load_janeway_settings`
-+ `django.setup` are applied by `tests/routes/conftest.py`; pytest-django test-DB
++ `django.setup` are applied by `host_tests/conftest.py`; pytest-django test-DB
 isolation is disabled (`-p no:django`):
 
 ```sh
@@ -45,9 +45,9 @@ export DB_VENDOR=postgres DB_HOST=127.0.0.1 DB_PORT=55415 \
        JANEWAY_HOST_TEST=1 FHR_FIXTURE=/tmp/synthetic_embedded_fhr_stamped.fa JOURNAL=fh-test \
        DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/opt/libmagic/lib \
        PYTHONDONTWRITEBYTECODE=1 \
-       PYTHONPATH="/path/to/sandbox:/path/to/janeway/src:/tmp/plugin-pin-work/src"
+       PYTHONPATH="/path/to/sandbox:/path/to/janeway/src"
 
-python -m pytest -p no:django tests/routes/test_janeway_article_sidebar_host.py -o addopts=""
+python -m pytest -p no:django host_tests/test_janeway_article_sidebar_host.py -o addopts=""
 ```
 
 Proven on real Janeway v1.8.4 (`e24b23bd…`) + PostgreSQL 15.20 `/fh-test/`,

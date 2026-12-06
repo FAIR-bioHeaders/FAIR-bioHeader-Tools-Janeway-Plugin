@@ -442,8 +442,8 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
     journal = journal or getattr(article, "journal", None)
     article_id = str(getattr(article, "pk", None) or getattr(article, "id", ""))
     journal_id = str(getattr(journal, "pk", None) or getattr(journal, "id", "") or "")
-    if not article_id:
-        raise ValueError("no Janeway article id; cannot bind revision")
+    if not journal_id or not article_id:
+        raise ValueError("missing Janeway journal or article id; cannot bind revision")
 
     # Choose the connected FH* carrier: manuscript first, then source_files.
     manuscripts = list(article.manuscript_files.all()) if hasattr(article, "manuscript_files") else []
@@ -549,6 +549,7 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
             "contract_version": worker_result.contract_version,
             "overall": worker_result.overall,
             "provenance": worker_result.provenance,
+            "context": worker_result.context,
         }
     revision_key = next(
         (
@@ -558,80 +559,95 @@ def janeway_article_to_routesubmission(article, journal=None, **kw):
         ),
         sha256,
     )
-    identity = json.dumps(
-        {
-            "article_revision": revision_key,
-            "journal_id": journal_id,
-            "sha256": sha256,
-            "verification_context": verification_context,
-        },
-        sort_keys=True,
+    source_object_id = f"janeway-file-{carrier.pk}"
+    source_identity = json.dumps(
+        [journal_id, article_id, source_object_id, revision_key, sha256],
         separators=(",", ":"),
     )
-    host_revision_id = f"janeway-rev-{hashlib.sha256(identity.encode('utf-8')).hexdigest()}"
+    source_revision = "janeway-source-" + hashlib.sha256(source_identity.encode()).hexdigest()
+    if worker_result is not None and (
+        worker_result.surface != surface
+        or worker_result.source.get("object_id") != source_object_id
+        or worker_result.source.get("revision_id") != source_revision
+    ):
+        os.unlink(capture_path)
+        raise ValueError("verification receipt belongs to a different source revision")
+    identity = json.dumps([source_revision, verification_context], sort_keys=True, separators=(",", ":"))
+    host_revision_id = f"janeway-rev-{hashlib.sha256(identity.encode()).hexdigest()}"
 
     reference = f"janeway-article-{article_id}-{sha256[:16]}"
     try:
         candidate_owner = safe_component(kw.get("owner") or store.new_owner(), "owner")
-        submission, _ = RouteSubmission.objects.get_or_create(
-            surface=surface,
-            host_object_id=host_object_id,
-            host_revision_id=host_revision_id,
-            defaults=dict(
-                route=ROUTE_FORM,
-                metadata_source=METADATA_EMBEDDED,
-                connection_mode=CONNECTION_LOCAL,
+        from django.db import transaction
+        with transaction.atomic():
+            submission, created = RouteSubmission.objects.get_or_create(
+                surface=surface,
+                host_object_id=host_object_id,
+                host_revision_id=host_revision_id,
                 journal_id=journal_id,
-                verification_context=verification_context,
-                attachment_owner=candidate_owner,
-                source_object_id=f"janeway-file-{getattr(carrier, 'pk', '')}",
-                source_revision_id=host_revision_id,
-                source_sha256=sha256,
-                source_size_bytes=size,
-                source_attachment_ref=reference,
-                source_media_type="application/octet-stream",
-            ),
-        )
-        owner = safe_component(submission.attachment_owner or candidate_owner, "owner")
-        if not submission.attachment_owner:
-            submission.attachment_owner = owner
-            submission.save(update_fields=["attachment_owner", "updated_at"])
-        attachment = store.register(
-            owner=owner,
-            reference=reference,
-            actor_id=kw.get("actor_id", "adapter"),
-            submission_key=key,
-            upload_path=capture_path,
-            filename=source_filename,
-        )
-        # Only a worker receipt bound to captured revision can establish
-        # verification. Persist revision-bound FHVerificationRecord.
-        if worker_result is not None:
-            from .routes.models import FHVerificationRecord
-            wr = worker_result
-            src = wr.source or {}
-            obs = wr.source_observed
-            ctx_obs = wr.context_observed
-            ctx_sha = (ctx_obs.sha256 if ctx_obs else "")
-            ctx_size = (ctx_obs.size_bytes if ctx_obs else None)
-            result_json = wr.to_dict()
-            FHVerificationRecord.objects.create(
-                submission=submission,
-                contract_version=wr.contract_version,
-                request_id=wr.request_id,
-                surface=wr.surface,
-                source_sha256=src.get("sha256", sha256),
-                source_size_bytes=src.get("size_bytes", size),
-                context_sha256=ctx_sha or "",
-                context_size_bytes=ctx_size,
-                overall=wr.overall,
-                stale=bool(wr.stale),
-                result_json=result_json,
-                errors=wr.errors,
+                defaults=dict(
+                    route=ROUTE_FORM,
+                    metadata_source=METADATA_EMBEDDED,
+                    connection_mode=CONNECTION_LOCAL,
+                    verification_context=verification_context,
+                    attachment_owner=candidate_owner,
+                    source_object_id=source_object_id,
+                    source_revision_id=source_revision,
+                    source_sha256=sha256,
+                    source_size_bytes=size,
+                    source_attachment_ref=reference,
+                    source_media_type="application/octet-stream",
+                ),
             )
-            submission.verification_status = wr.overall
-            submission.verification_detail = f"worker receipt {wr.request_id}"
-            submission.save(update_fields=["verification_status", "verification_detail", "updated_at"])
+            owner = safe_component(submission.attachment_owner or candidate_owner, "owner")
+            if not submission.attachment_owner:
+                submission.attachment_owner = owner
+                submission.save(update_fields=["attachment_owner", "updated_at"])
+            attachment = store.register(
+                owner=owner,
+                reference=reference,
+                actor_id=kw.get("actor_id", "adapter"),
+                submission_key=key,
+                upload_path=capture_path,
+                filename=source_filename,
+            )
+            # Only a worker receipt bound to captured revision can establish
+            # verification. Persist revision-bound FHVerificationRecord.
+            if worker_result is not None:
+                from .routes.models import FHVerificationRecord
+                wr = worker_result
+                src = wr.source or {}
+                obs = wr.source_observed
+                ctx_obs = wr.context_observed
+                ctx_sha = (ctx_obs.sha256 if ctx_obs else "")
+                ctx_size = (ctx_obs.size_bytes if ctx_obs else None)
+                result_json = wr.to_dict()
+                FHVerificationRecord.objects.create(
+                    submission=submission,
+                    contract_version=wr.contract_version,
+                    request_id=wr.request_id,
+                    surface=wr.surface,
+                    source_sha256=src.get("sha256", sha256),
+                    source_size_bytes=src.get("size_bytes", size),
+                    context_sha256=ctx_sha or "",
+                    context_size_bytes=ctx_size,
+                    overall=wr.overall,
+                    stale=bool(wr.stale),
+                    result_json=result_json,
+                    errors=wr.errors,
+                )
+                submission.verification_status = wr.overall
+                submission.verification_detail = f"worker receipt {wr.request_id}"
+                submission.save(update_fields=["verification_status", "verification_detail", "updated_at"])
+            if created:
+                previous = RouteSubmission.objects.select_for_update().filter(
+                    journal_id=journal_id, surface=surface, host_object_id=host_object_id,
+                    pk__lt=submission.pk,
+                ).exclude(verification_status="invalidated")
+                for prior in previous:
+                    prior.mark_invalidated("superseded Janeway revision")
+                    prior.save()
+                    prior.verification_records.update(stale=True)
     finally:
         try:
             os.unlink(capture_path)

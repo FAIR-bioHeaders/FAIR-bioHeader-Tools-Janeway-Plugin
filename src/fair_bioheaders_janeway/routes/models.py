@@ -134,8 +134,9 @@ class RouteSubmission(models.Model):
         ]
         constraints = [
             models.UniqueConstraint(
-                fields=["surface", "host_object_id", "host_revision_id"],
-                name="fhj_unique_host_revision",
+                fields=["journal_id", "surface", "host_object_id", "host_revision_id"],
+                condition=~models.Q(journal_id=""),
+                name="fhj_unique_janeway_revision",
             ),
         ]
 
